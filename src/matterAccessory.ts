@@ -46,6 +46,14 @@ const OUTDOOR_PLAUSIBLE_MAX = 50;
 const DEFAULT_COOL_RANGE: Range = {min: 16, max: 31};
 const DEFAULT_HEAT_RANGE: Range = {min: 10, max: 31};
 
+/**
+ * How long fan writes must go quiet before the last one is sent. Apple Home
+ * sends a burst for one change: turning a fan to Auto arrives as High, 100%,
+ * then Auto. Sending each would run the unit at its top speed on the way.
+ * Mutable so tests can set it to 0.
+ */
+export const fanTiming = {settleMs: 800};
+
 /** Prefer the user's MELView name over the Wi-Fi module's default MAC label. */
 function accessoryName(device: Unit): string {
     const candidates = [device.room, device.name, device.capabilities?.unitname, device.state?.unitname];
@@ -88,6 +96,9 @@ export class MelviewMatterAccessory {
     private commandQueue: Promise<void> = Promise.resolve();
     private pendingCommands = 0;
     private commandRevision = 0;
+    /** Bumped by each fan write, so a write a later one replaced is never sent. */
+    private fanRevision = 0;
+    private lastFanWriteAt = 0;
 
     private static readonly DEFAULT_POLL_SECONDS = 10;
     private static readonly MIN_POLL_SECONDS = 5;
@@ -298,7 +309,7 @@ export class MelviewMatterAccessory {
      * Queues work that builds its commands only once the commands ahead of it
      * have been sent, so it can read the state they left behind.
      */
-    private queueCommands(build: () => Command[]): Promise<void> {
+    private queueCommands(build: () => Command[] | undefined | Promise<Command[] | undefined>): Promise<void> {
         // A real request makes every outstanding echo expectation stale: the
         // state it was recorded from is about to change. Without this, a quick
         // on-then-off would see the second change swallowed as an echo of the
@@ -306,7 +317,12 @@ export class MelviewMatterAccessory {
         this.lastPushed = {};
         this.pendingCommands++;
         this.commandRevision++;
-        const task = this.commandQueue.then(() => this.executeCommand(build()))
+        const task = this.commandQueue.then(async () => {
+            const commands = await build();
+            if (commands) {
+                await this.executeCommand(commands);
+            }
+        })
             .finally(() => {
                 this.pendingCommands--;
             });
@@ -392,8 +408,27 @@ export class MelviewMatterAccessory {
     }
 
     private applyFanPercent(percent: number): Promise<void> {
-        const code = percentToFanCode(percent, this.device.capabilities);
-        return this.command(new CommandFanCode(code, this.device, this.platform));
+        return this.sendFanCode(percentToFanCode(percent, this.device.capabilities));
+    }
+
+    /**
+     * Sends a fan code once fan writes have gone quiet, and only if no later
+     * fan write replaced it. A replaced write sends nothing and pushes nothing:
+     * the write that replaced it is already queued and gives Home the result.
+     */
+    private sendFanCode(code: number): Promise<void> {
+        const revision = ++this.fanRevision;
+        this.lastFanWriteAt = Date.now();
+        return this.queueCommands(async () => {
+            while (revision === this.fanRevision) {
+                const wait = this.lastFanWriteAt + fanTiming.settleMs - Date.now();
+                if (wait <= 0) {
+                    return [new CommandFanCode(code, this.device, this.platform)];
+                }
+                await new Promise(resolve => setTimeout(resolve, wait));
+            }
+            return undefined;
+        });
     }
 
     /**
@@ -427,7 +462,7 @@ export class MelviewMatterAccessory {
         }
         const code = fanModeToFanCode(fanMode, this.device.capabilities);
         if (code !== undefined) {
-            return this.command(new CommandFanCode(code, this.device, this.platform));
+            return this.sendFanCode(code);
         }
         if (fanMode === FanMode.Off || fanMode === FanMode.Auto || fanMode === FanMode.Smart) {
             return this.applyFanPercent(0);
@@ -523,9 +558,13 @@ export class MelviewMatterAccessory {
      * In Matter a percentSetting of 0 means the fan is off. Auto fan must not
      * be shown that way: a controller that sees a running AC with its fan off
      * may "turn the fan on", which means a speed, and the default is 100% - the
-     * unit's top stage. So in Auto the setting is null, as the spec requires,
-     * and the current speed, which MELView does not report in auto, is shown as
-     * the lowest stage while the unit is running.
+     * unit's top stage. So Auto is shown as fan mode Auto at the lowest stage,
+     * which MELView does not report in auto anyway.
+     *
+     * The spec asks for a null percentSetting in Auto, but Apple Home then
+     * greys out its fan speed control, leaving no way to pick a speed. The
+     * original plugin showed auto fan as the lowest speed, with the control
+     * usable; so does this one. Moving it to 0% selects auto fan again.
      */
     private fanState(): FanControlState {
         const sequence = this.autoFan ? FanModeSequence.OffLowMedHighAuto : FanModeSequence.OffLowMedHigh;
@@ -534,7 +573,7 @@ export class MelviewMatterAccessory {
             return {
                 fanMode: FanMode.Auto,
                 fanModeSequence: sequence,
-                percentSetting: null,
+                percentSetting: lowest,
                 percentCurrent: this.state.power === 1 ? lowest : 0,
             };
         }

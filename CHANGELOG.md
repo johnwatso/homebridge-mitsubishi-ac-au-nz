@@ -3,6 +3,19 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Apple Home greyed out the fan speed with the fan on Auto.** Auto fan was
+  published with no set speed (null), as the Matter spec asks, and Apple Home
+  then disables its fan control, leaving no way to pick a speed. Auto fan is now
+  shown at the lowest speed, as the original plugin showed it, and the control
+  stays usable. Moving it to 0% selects auto fan again. Found in a live test.
+- **A burst of fan writes from Apple Home could run the unit at full speed.**
+  Apple Home sends one fan change as several writes. Turning the fan to Auto
+  arrives as High, then 100%, then Auto, and each was sent to the unit. Fan
+  writes now wait 0.8 s to settle, and only the last one is sent.
+
 ## [1.6.0] - 2026-12-16
 
 ### Added

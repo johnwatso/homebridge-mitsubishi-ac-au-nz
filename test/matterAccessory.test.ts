@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import {API, Logger, MatterAccessory, PlatformConfig} from 'homebridge';
 
 import {Capabilities, CommandResponse, State, Unit, WorkMode} from '../src/data';
-import {MelviewMatterAccessory} from '../src/matterAccessory';
+import {fanTiming, MelviewMatterAccessory} from '../src/matterAccessory';
+
+// Fan writes wait to settle before sending; most tests check what is sent, not when.
+fanTiming.settleMs = 0;
 import {Command} from '../src/melviewCommand';
 import {MelviewMitsubishiHomebridgePlatform} from '../src/platform';
 import {FanMode, FanModeSequence, SystemMode, ThermostatRunningMode} from '../src/matterMapping';
@@ -394,8 +397,9 @@ test('auto fan is never shown as a fan that is off', () => {
     const fan = new MelviewMatterAccessory(platform(async () => ({} as CommandResponse)), unit)
         .buildAccessories()[0].clusters.fanControl as Record<string, unknown>;
     assert.equal(fan.fanMode, FanMode.Auto);
-    // The spec: in Auto, percentSetting shall be null.
-    assert.equal(fan.percentSetting, null);
+    // Not the spec's null: Apple Home greys out its fan speed control for null,
+    // leaving no way to pick a speed. The lowest stage is what the original showed.
+    assert.equal(fan.percentSetting, 20);
     assert.equal(fan.percentCurrent, 20, 'a running unit shows its lowest stage, not 0');
 
     unit.state!.power = 0;
@@ -442,4 +446,37 @@ test('a setpoint the unit already has is not sent again', async () => {
     await thermostat.occupiedHeatingSetpointChange!({occupiedHeatingSetpoint: 2500});
     await thermostat.occupiedCoolingSetpointChange!({occupiedCoolingSetpoint: 2500});
     assert.deepEqual(calls, ['TS25']);
+});
+
+test('a burst of fan writes from Apple Home sends only the last', async () => {
+    // Apple Home turns a fan to Auto as High, then 100%, then Auto. Each sent on
+    // its own would run the unit at its top speed on the way to auto.
+    const saved = fanTiming.settleMs;
+    fanTiming.settleMs = 50;
+    try {
+        const unit = device();
+        unit.state!.setfan = 3;
+        const {calls, controller} = recordingPlatform(unit);
+        const fan = controller.buildAccessories()[0].handlers!.fanControl!;
+        await Promise.all([
+            fan.fanModeChange!({fanMode: FanMode.High}),
+            fan.percentSettingChange!({percentSetting: 100}),
+            fan.fanModeChange!({fanMode: FanMode.Auto}),
+        ]);
+        assert.deepEqual(calls, ['FS0']);
+
+        // A write after the burst has settled is its own change.
+        await fan.percentSettingChange!({percentSetting: 60});
+        assert.deepEqual(calls, ['FS0', 'FS3']);
+    } finally {
+        fanTiming.settleMs = saved;
+    }
+});
+
+test('dragging the fan speed to 0% selects auto fan', async () => {
+    const unit = device();
+    unit.state!.setfan = 3;
+    const {calls, controller} = recordingPlatform(unit);
+    await controller.buildAccessories()[0].handlers!.fanControl!.percentSettingChange!({percentSetting: 0});
+    assert.deepEqual(calls, ['FS0']);
 });
