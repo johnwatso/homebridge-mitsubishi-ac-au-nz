@@ -3,6 +3,39 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-16
+
+### Added
+- **Auto mode.** Units that can run in auto now offer it in Home, using the
+  Thermostat AutoMode feature Homebridge 2.5 added to air conditioners. Mitsubishi
+  auto keeps a single target, so Home shows equal heating and cooling setpoints
+  (a deadband of 0), and moving either one sets that target, clamped to the
+  unit's auto range. The thermostat also reports whether the unit is currently
+  heating or cooling (`thermostatRunningMode`, from MELView's `automode`).
+- **Auto fan.** Units with auto fan show it as the Matter Auto fan mode, rather
+  than as 0%. Choosing Auto, or 0% on the slider, selects it.
+
+### Fixed
+- **Low, Medium and High fan modes did nothing.** They were left to a percentage
+  change that Matter never sends, so asking Siri or a controller for "low" was
+  ignored. They now select the unit's lowest, middle and highest stage.
+- **A three-stage unit's medium speed read as High.** Fan modes are now worked
+  out by stage instead of by percentage, so 67% is Medium.
+
+### Changed
+- **Requires Homebridge 2.5.0 or newer** (was 2.3.0). Both Auto features are
+  composed by the plugin: Homebridge 2.5 does not add fan Auto to an air
+  conditioner, whose fan cluster is optional, and skips its own thermostat
+  AutoMode step once a device type is composed. On Homebridge without the
+  requirements to compose them, the plugin offers neither feature rather than
+  failing to register.
+- Upgrading from 1.5.x rebuilds the air conditioner once in the new shape, on
+  the first start. Verified against a real 1.5.4 cache: it keeps its Matter
+  endpoint, so Apple Home should keep its room and automations, and from the
+  next start it is restored from cache with both features.
+- The plugin's own guard against echoing its state pushes back as commands
+  stays. Homebridge 2.5.1 filters those echoes itself, but 2.5.0 does not.
+
 ## [1.5.4] - 2026-10-20
 
 ### Fixed

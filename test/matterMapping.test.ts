@@ -2,19 +2,23 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {clusters} from 'homebridge';
 import {
+    autoModeLimits,
     ControlSequenceOfOperation,
     controlSequenceFor,
     fanCodeToFanMode,
     fanCodeToPercent,
     FanMode,
+    fanModeToFanCode,
     FanModeSequence,
     fromCentiDegrees,
     ModeSupport,
     modeSupportFor,
     occupiedSetpoints,
     percentToFanCode,
+    runningModeFor,
     SystemMode,
     systemModeToCommand,
+    ThermostatRunningMode,
     toCentiDegrees,
     workModeToSystemMode,
 } from '../src/matterMapping';
@@ -134,9 +138,16 @@ test('the hand-written Matter enum values match the spec definitions', () => {
         High: clusters.FanControl.FanMode.High,
         On: clusters.FanControl.FanMode.On,
         Auto: clusters.FanControl.FanMode.Auto,
+        Smart: clusters.FanControl.FanMode.Smart,
     });
     assert.deepEqual({...FanModeSequence}, {
         OffLowMedHigh: clusters.FanControl.FanModeSequence.OffLowMedHigh,
+        OffLowMedHighAuto: clusters.FanControl.FanModeSequence.OffLowMedHighAuto,
+    });
+    assert.deepEqual({...ThermostatRunningMode}, {
+        Off: clusters.Thermostat.ThermostatRunningMode.Off,
+        Cool: clusters.Thermostat.ThermostatRunningMode.Cool,
+        Heat: clusters.Thermostat.ThermostatRunningMode.Heat,
     });
 });
 
@@ -183,4 +194,74 @@ test('all Mitsubishi fan ladders round-trip through integer Matter percentages',
 
 test('zero percent selects the lowest speed when auto fan is unsupported', () => {
     assert.equal(percentToFanCode(0, caps({fanstage: 3, hasautofan: 0})), 2);
+});
+
+test('auto work mode is Auto on a thermostat with the AutoMode feature', () => {
+    const auto = {power: 1, setmode: WorkMode.AUTO, settemp: '22', roomtemp: '19'} as State;
+    assert.equal(workModeToSystemMode(auto, true), SystemMode.Auto);
+    assert.equal(workModeToSystemMode({...auto, power: 0}, true), SystemMode.Off);
+});
+
+test('running mode says which way the unit is working, including in auto', () => {
+    const on = {power: 1} as State;
+    assert.equal(runningModeFor({...on, setmode: WorkMode.HEAT}), ThermostatRunningMode.Heat);
+    assert.equal(runningModeFor({...on, setmode: WorkMode.COOL}), ThermostatRunningMode.Cool);
+    assert.equal(runningModeFor({...on, setmode: WorkMode.AUTO, automode: 2}), ThermostatRunningMode.Heat);
+    assert.equal(runningModeFor({...on, setmode: WorkMode.AUTO, automode: 3}), ThermostatRunningMode.Cool);
+    assert.equal(runningModeFor({...on, setmode: WorkMode.AUTO, automode: 0}), ThermostatRunningMode.Off);
+    assert.equal(runningModeFor({...on, setmode: WorkMode.FAN}), ThermostatRunningMode.Off);
+    assert.equal(runningModeFor({power: 0, setmode: WorkMode.HEAT} as State), ThermostatRunningMode.Off);
+});
+
+test('auto limits keep cooling at or above heating, as AutoMode requires', () => {
+    const limits = autoModeLimits({cool: {min: 16, max: 28}, heat: {min: 10, max: 31}});
+    assert.deepEqual(limits, {cool: {min: 16, max: 28}, heat: {min: 10, max: 28}});
+    // Every setpoint the unit can report then gives cool >= heat.
+    for (let t = 5; t <= 35; t += 0.5) {
+        const s = occupiedSetpoints(t, limits)!;
+        assert.ok(s.occupiedCoolingSetpoint >= s.occupiedHeatingSetpoint, `cool < heat at ${t}`);
+    }
+    assert.deepEqual(autoModeLimits({cool: {min: 16, max: 31}, heat: {min: 18, max: 30}}),
+        {cool: {min: 18, max: 31}, heat: {min: 18, max: 30}});
+});
+
+test('named fan modes pick the lowest, middle and highest stage', () => {
+    const ladders: Record<number, [number, number, number]> = {
+        1: [5, 5, 5], 2: [2, 5, 5], 3: [2, 3, 5], 4: [2, 5, 6], 5: [1, 3, 6],
+    };
+    for (const [stages, [low, medium, high]] of Object.entries(ladders)) {
+        const c = caps({fanstage: Number(stages), hasautofan: 1});
+        assert.equal(fanModeToFanCode(FanMode.Low, c), low, `${stages}-stage low`);
+        assert.equal(fanModeToFanCode(FanMode.Medium, c), medium, `${stages}-stage medium`);
+        assert.equal(fanModeToFanCode(FanMode.High, c), high, `${stages}-stage high`);
+        assert.equal(fanModeToFanCode(FanMode.On, c), high, `${stages}-stage on`);
+    }
+    for (const mode of [FanMode.Off, FanMode.Auto, FanMode.Smart]) {
+        assert.equal(fanModeToFanCode(mode, caps({fanstage: 5})), undefined);
+    }
+});
+
+test('a three-stage medium speed reads as Medium, not High', () => {
+    // Regression: medium is 67%, which the old percentage buckets called High.
+    const c = caps({fanstage: 3, hasautofan: 0});
+    assert.equal(fanCodeToFanMode(2, c), FanMode.Low);
+    assert.equal(fanCodeToFanMode(3, c), FanMode.Medium);
+    assert.equal(fanCodeToFanMode(5, c), FanMode.High);
+});
+
+test('a named fan mode round-trips through the unit and back', () => {
+    for (const stages of [2, 3, 4, 5]) {
+        const c = caps({fanstage: stages, hasautofan: 1});
+        for (const mode of [FanMode.Low, FanMode.High]) {
+            assert.equal(fanCodeToFanMode(fanModeToFanCode(mode, c), c, true), mode, `${stages}-stage ${mode}`);
+        }
+    }
+    const five = caps({fanstage: 5, hasautofan: 1});
+    assert.equal(fanCodeToFanMode(fanModeToFanCode(FanMode.Medium, five), five, true), FanMode.Medium);
+});
+
+test('auto fan reads as Auto when the fan cluster has the Auto feature', () => {
+    const c = caps({fanstage: 5, hasautofan: 1});
+    assert.equal(fanCodeToFanMode(0, c, true), FanMode.Auto);
+    assert.equal(fanCodeToFanMode(0, c, false), FanMode.Off);
 });

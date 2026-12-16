@@ -1,5 +1,5 @@
 import {Capabilities, Range, State, WorkMode} from './data';
-import {fanCodeToRotationSpeed, rotationSpeedToFanCode} from './fanMapping';
+import {fanCodeForLevel, fanCodeToRotationSpeed, fanLevelForCode, rotationSpeedToFanCode} from './fanMapping';
 
 /**
  * Pure translation between MELView state and Matter cluster state.
@@ -35,15 +35,24 @@ export const FanMode = {
     High: 3,
     On: 4,
     Auto: 5,
+    Smart: 6,
 } as const;
 
 /**
- * Matter FanControl::FanModeSequence. Only the non-auto sequence: Homebridge
- * backs fanControl handlers with a FanControl server that has no Auto feature,
- * so Matter rejects the Auto sequences and the Auto fan mode.
+ * Matter FanControl::FanModeSequence. Declaring the Auto sequence is what makes
+ * Homebridge 2.5+ give the fan cluster its Auto feature; without that feature
+ * Matter rejects both the sequence and the Auto fan mode.
  */
 export const FanModeSequence = {
     OffLowMedHigh: 0,
+    OffLowMedHighAuto: 2,
+} as const;
+
+/** Matter Thermostat::ThermostatRunningMode, an AutoMode-only attribute. */
+export const ThermostatRunningMode = {
+    Off: 0,
+    Cool: 3,
+    Heat: 4,
 } as const;
 
 /** Matter temperatures are int16 in 0.01 °C. */
@@ -63,11 +72,12 @@ export function fromCentiDegrees(centi: number): number {
 /**
  * MELView work mode + power -> Matter Thermostat systemMode.
  *
- * Homebridge's RoomAirConditioner thermostat has no AutoMode feature, and Matter
- * rejects the Auto systemMode (and the AutoMode-only attributes) without it. So
- * a unit running in auto is shown as whichever way it is currently working.
+ * Matter rejects the Auto systemMode unless the thermostat has the AutoMode
+ * feature, which the plugin asks for only on units that can run in auto. A
+ * unit without it that is somehow in auto is shown as whichever way it is
+ * currently working.
  */
-export function workModeToSystemMode(state: State): number {
+export function workModeToSystemMode(state: State, autoMode = false): number {
     if (state.power === 0) {
         return SystemMode.Off;
     }
@@ -77,6 +87,9 @@ export function workModeToSystemMode(state: State): number {
         case WorkMode.COOL:
             return SystemMode.Cool;
         case WorkMode.AUTO:
+            if (autoMode) {
+                return SystemMode.Auto;
+            }
             return Number.parseFloat(state.roomtemp) < Number.parseFloat(state.settemp) ?
                 SystemMode.Heat : SystemMode.Cool;
         case WorkMode.DRY:
@@ -86,6 +99,32 @@ export function workModeToSystemMode(state: State): number {
         default:
             return SystemMode.Off;
     }
+}
+
+/**
+ * Which way the unit is working right now, for the AutoMode-only
+ * thermostatRunningMode. In auto, MELView's `automode` says whether it is
+ * currently heating (2) or cooling (3).
+ */
+export function runningModeFor(state: State): number {
+    if (state.power === 0) {
+        return ThermostatRunningMode.Off;
+    }
+    if (state.setmode === WorkMode.HEAT) {
+        return ThermostatRunningMode.Heat;
+    }
+    if (state.setmode === WorkMode.COOL) {
+        return ThermostatRunningMode.Cool;
+    }
+    if (state.setmode === WorkMode.AUTO) {
+        if (state.automode === 2) {
+            return ThermostatRunningMode.Heat;
+        }
+        if (state.automode === 3) {
+            return ThermostatRunningMode.Cool;
+        }
+    }
+    return ThermostatRunningMode.Off;
 }
 
 /**
@@ -107,6 +146,19 @@ export function modeSupportFor(capabilities?: Capabilities, dryEnabled = false):
         heat: capabilities?.hascoolonly !== 1,
     };
 }
+
+/** Whether to give the thermostat Matter's AutoMode feature: it needs both heating and cooling. */
+export function exposesAutoMode(support: ModeSupport): boolean {
+    return support.auto && support.heat;
+}
+
+/**
+ * The deadband this plugin declares for AutoMode, in 0.1 °C. MELView auto has a
+ * single target, shown as equal heating and cooling setpoints, so there is no
+ * gap to keep between them. Declaring it is also what asks Homebridge for the
+ * AutoMode feature.
+ */
+export const AUTO_SETPOINT_DEADBAND = 0;
 
 /**
  * Inbound: a Matter systemMode write from the Home app -> the MELView power and
@@ -144,6 +196,21 @@ export function clampToRange(value: number, range: Range): number {
 }
 
 /**
+ * Limits an AutoMode thermostat can live with. With AutoMode, matter.js
+ * rejects every setpoint update unless the cooling limits sit at or above the
+ * heating ones (by the deadband, which is 0 here). So the heating maximum is
+ * kept to the cooling maximum, and the cooling minimum to the heating minimum.
+ * The single MELView setpoint, clamped into each range, then always gives a
+ * cooling setpoint at or above the heating one.
+ */
+export function autoModeLimits(limits: SetpointLimits): SetpointLimits {
+    return {
+        cool: {min: Math.max(limits.cool.min, limits.heat.min), max: limits.cool.max},
+        heat: {min: limits.heat.min, max: Math.min(limits.heat.max, limits.cool.max)},
+    };
+}
+
+/**
  * MELView exposes a single setpoint, but Matter carries separate heating and
  * cooling setpoints and validates each against its own limits - writing one
  * outside its range throws a ConstraintError that drops the whole thermostat
@@ -158,8 +225,9 @@ export function occupiedSetpoints(settemp: string | number | undefined, limits: 
         return undefined;
     }
     const cool = clampToRange(value, limits.cool);
-    // This thermostat has no AutoMode feature or shared setpoint deadband.
-    // Cooling limits must not lower a valid heating setpoint (or vice versa).
+    // Each value is clamped on its own, so cooling limits never lower a valid
+    // heating setpoint (or vice versa). With AutoMode the limits come from
+    // autoModeLimits, which keeps the cooling setpoint at or above the heating one.
     const heat = clampToRange(value, limits.heat);
     return {
         occupiedCoolingSetpoint: Math.round(cool * 100),
@@ -175,22 +243,42 @@ export function controlSequenceFor(capabilities?: Capabilities): number {
 }
 
 /**
- * MELView fan code -> Matter FanControl fanMode. Code 0 (auto fan, or no speed)
- * is reported as Off/0%: Matter has no Auto fan mode here, and 0% is also what
- * Home sends back to select auto fan.
+ * MELView fan code -> Matter FanControl fanMode. Code 0 (auto fan) is Auto when
+ * the fan cluster has the Auto feature, and Off otherwise, which with 0% is
+ * also what Home sends back to select auto fan. A speed maps by stage: the
+ * lowest is Low, the highest High, anything between Medium.
  */
-export function fanCodeToFanMode(setfan: number | undefined, capabilities?: Capabilities): number {
+export function fanCodeToFanMode(setfan: number | undefined, capabilities?: Capabilities, autoFan = false): number {
     if (setfan === 0) {
-        return FanMode.Off;
+        return autoFan ? FanMode.Auto : FanMode.Off;
     }
-    const percent = fanCodeToRotationSpeed(setfan, capabilities) as number;
-    if (percent <= 33) {
-        return FanMode.Low;
+    switch (fanLevelForCode(setfan, capabilities)) {
+        case 'high':
+            return FanMode.High;
+        case 'medium':
+            return FanMode.Medium;
+        default:
+            return FanMode.Low;
     }
-    if (percent <= 66) {
-        return FanMode.Medium;
+}
+
+/**
+ * Inbound: a named Matter fan mode -> the MELView fan code to send, or
+ * undefined for Off, Auto and Smart, which select auto fan (or the lowest
+ * speed) through the 0% path instead.
+ */
+export function fanModeToFanCode(fanMode: number, capabilities?: Capabilities): number | undefined {
+    switch (fanMode) {
+        case FanMode.Low:
+            return fanCodeForLevel('low', capabilities);
+        case FanMode.Medium:
+            return fanCodeForLevel('medium', capabilities);
+        case FanMode.High:
+        case FanMode.On:
+            return fanCodeForLevel('high', capabilities);
+        default:
+            return undefined;
     }
-    return FanMode.High;
 }
 
 /** MELView fan code -> Matter FanControl percentSetting (0-100). */

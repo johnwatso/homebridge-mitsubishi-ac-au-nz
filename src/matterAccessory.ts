@@ -15,18 +15,24 @@ import {
     energyPollStartDate,
     parseHourlyUsage,
 } from './energy';
+import {hasAutoFan} from './fanMapping';
 import {
+    AUTO_SETPOINT_DEADBAND,
+    autoModeLimits,
     clampToRange,
     controlSequenceFor,
+    exposesAutoMode,
     fanCodeToFanMode,
     fanCodeToPercent,
     FanMode,
+    fanModeToFanCode,
     FanModeSequence,
     fromCentiDegrees,
     ModeSupport,
     modeSupportFor,
     occupiedSetpoints,
     percentToFanCode,
+    runningModeFor,
     SetpointLimits,
     systemModeToCommand,
     toCentiDegrees,
@@ -64,6 +70,10 @@ export class MelviewMatterAccessory {
     public readonly outdoorUuid?: string;
     private readonly displayName: string;
     private readonly modeSupport: ModeSupport;
+    /** The thermostat carries Matter's AutoMode feature (Homebridge 2.5+), for units that can run in auto. */
+    private readonly autoMode: boolean;
+    /** The fan cluster carries Matter's Auto feature (Homebridge 2.5+), for units with auto fan. */
+    private readonly autoFan: boolean;
     private lastFaultKey?: string;
 
     /** Set only when the unit reports energy monitoring and it isn't disabled in config. */
@@ -92,6 +102,12 @@ export class MelviewMatterAccessory {
         this.displayName = accessoryName(device);
         this.acUuid = this.matter.uuid.generate(device.unitid);
         this.modeSupport = modeSupportFor(device.capabilities, Boolean(platform.config.dry));
+        // Without the requirements to compose them (Homebridge before 2.4), the
+        // Auto features are left out entirely: declaring their attributes on the
+        // stock type would make Matter refuse the accessory.
+        const composable = this.matter.deviceRequirements?.RoomAirConditioner !== undefined;
+        this.autoMode = composable && exposesAutoMode(this.modeSupport);
+        this.autoFan = composable && hasAutoFan(device.capabilities);
         if (this.exposesOutdoor()) {
             this.outdoorUuid = this.matter.uuid.generate(device.unitid + '-outdoor');
         }
@@ -148,7 +164,7 @@ export class MelviewMatterAccessory {
         return {
             UUID: this.acUuid,
             displayName: this.displayName,
-            deviceType: this.matter.deviceTypes.RoomAirConditioner,
+            deviceType: this.acDeviceType(),
             serialNumber: this.device.unitid,
             manufacturer: 'Mitsubishi Electric',
             model: this.device.capabilities?.adaptortype ?? 'Mitsubishi AC',
@@ -190,6 +206,31 @@ export class MelviewMatterAccessory {
                 },
             },
         };
+    }
+
+    /**
+     * The stock Room Air Conditioner, with Matter's Auto features composed in
+     * for a unit that has them.
+     *
+     * Composing both here, rather than leaving them to Homebridge, is
+     * deliberate. FanControl is optional on this device type, so Homebridge
+     * 2.5's own fan Auto step finds no fan cluster to add Auto to, and
+     * registration then fails on the Auto fan mode. Once the device type is
+     * composed, Homebridge also skips its own thermostat AutoMode step, so that
+     * has to be composed here too. Homebridge records the chosen features with
+     * its cache, so a restart restores the same shape.
+     */
+    private acDeviceType(): MatterAccessory['deviceType'] {
+        const stock = this.matter.deviceTypes.RoomAirConditioner;
+        if (!this.autoMode && !this.autoFan) {
+            return stock;
+        }
+        const requirements = this.matter.deviceRequirements.RoomAirConditioner;
+        const composed = [
+            ...(this.autoMode ? [requirements.ThermostatServer.with('Heating', 'Cooling', 'AutoMode')] : []),
+            ...(this.autoFan ? [requirements.FanControlServer.with('Auto')] : []),
+        ];
+        return stock.with(...composed);
     }
 
     private buildOutdoorAccessory(): MatterAccessory {
@@ -327,10 +368,14 @@ export class MelviewMatterAccessory {
     private clampSetpoint(requested: number, written: WorkMode): number {
         const limits = this.setpointLimits();
         const running = this.state.setmode;
-        const mode = running === WorkMode.HEAT || running === WorkMode.COOL ? running : written;
         const step = this.device.capabilities?.halfdeg === 1 ? 0.5 : 1;
-        return clampToRange(Math.round(requested / step) * step,
-            mode === WorkMode.HEAT ? limits.heat : limits.cool);
+        const rounded = Math.round(requested / step) * step;
+        if (running === WorkMode.AUTO) {
+            // Auto has its own range on MELView, falling back to the cooling one.
+            return clampToRange(rounded, this.range(WorkMode.AUTO, limits.cool));
+        }
+        const mode = running === WorkMode.HEAT || running === WorkMode.COOL ? running : written;
+        return clampToRange(rounded, mode === WorkMode.HEAT ? limits.heat : limits.cool);
     }
 
     private applyFanPercent(percent: number | null): Promise<void> {
@@ -339,17 +384,24 @@ export class MelviewMatterAccessory {
     }
 
     /**
-     * Fan mode only needs handling for the cases the percent slider can't express:
-     * Off and Auto. Numeric speed modes are driven by percentSettingChange, so we
-     * ignore them here to avoid sending a duplicate command.
+     * A named fan mode, as Siri and some controllers set it. Matter does not
+     * follow a fan mode write with a percentage of its own, so Low, Medium and
+     * High (and On) are sent here as the unit's lowest, middle and highest
+     * stage; they used to be ignored, so asking for "low" did nothing.
      *
-     * MELView has no "fan stopped while running" state. Off and Auto select
-     * auto fan where supported, otherwise the lowest supported speed.
+     * MELView has no "fan stopped while running" state. Off, Auto and Smart
+     * select auto fan where supported, otherwise the lowest supported speed.
      */
-    private applyFanMode(fanMode: number): Promise<void> | void {
-        if (fanMode === FanMode.Off || fanMode === FanMode.Auto) {
+    private applyFanMode(fanMode: number): Promise<void> {
+        const code = fanModeToFanCode(fanMode, this.device.capabilities);
+        if (code !== undefined) {
+            return this.command(new CommandFanCode(code, this.device, this.platform));
+        }
+        if (fanMode === FanMode.Off || fanMode === FanMode.Auto || fanMode === FanMode.Smart) {
             return this.applyFanPercent(0);
         }
+        this.platform.log.warn('Ignoring fan mode', fanMode, 'for', this.device.room, '- it is not one Matter defines.');
+        return this.pushAcState();
     }
 
     // ---- device -> Home state push ------------------------------------------
@@ -398,18 +450,25 @@ export class MelviewMatterAccessory {
     // ---- State mapping helpers ----------------------------------------------
 
     /**
-     * Only attributes the Heating+Cooling thermostat allows: thermostatRunningMode
-     * and minSetpointDeadBand need the AutoMode feature, and Matter refuses to
-     * register the accessory if they are set without it.
+     * thermostatRunningMode and minSetpointDeadBand need the AutoMode feature,
+     * and Matter refuses to register the accessory if they are set without it.
+     * So they are only declared for a unit that can run in auto, and declaring
+     * the deadband is what asks Homebridge 2.5+ for the feature.
      */
     private thermostatState(includeLimits: boolean): ThermostatState {
         const limits = this.setpointLimits();
         const base: ThermostatState = {
             localTemperature: toCentiDegrees(this.state.roomtemp) ?? null,
-            systemMode: workModeToSystemMode(this.state),
+            systemMode: workModeToSystemMode(this.state, this.autoMode),
             ...occupiedSetpoints(this.state.settemp, limits),
         };
+        if (this.autoMode) {
+            base.thermostatRunningMode = runningModeFor(this.state);
+        }
         if (includeLimits) {
+            if (this.autoMode) {
+                base.minSetpointDeadBand = AUTO_SETPOINT_DEADBAND;
+            }
             base.controlSequenceOfOperation = controlSequenceFor(this.device.capabilities);
             base.minCoolSetpointLimit = limits.cool.min * 100;
             base.maxCoolSetpointLimit = limits.cool.max * 100;
@@ -431,18 +490,19 @@ export class MelviewMatterAccessory {
     private fanState(): FanControlState {
         const percent = fanCodeToPercent(this.state.setfan, this.device.capabilities);
         return {
-            fanMode: fanCodeToFanMode(this.state.setfan, this.device.capabilities),
-            fanModeSequence: FanModeSequence.OffLowMedHigh,
+            fanMode: fanCodeToFanMode(this.state.setfan, this.device.capabilities, this.autoFan),
+            fanModeSequence: this.autoFan ? FanModeSequence.OffLowMedHighAuto : FanModeSequence.OffLowMedHigh,
             percentSetting: percent,
             percentCurrent: percent,
         };
     }
 
     private setpointLimits(): SetpointLimits {
-        return {
+        const limits = {
             cool: this.range(WorkMode.COOL, DEFAULT_COOL_RANGE),
             heat: this.range(WorkMode.HEAT, DEFAULT_HEAT_RANGE),
         };
+        return this.autoMode ? autoModeLimits(limits) : limits;
     }
 
     private range(mode: WorkMode, fallback: Range): Range {

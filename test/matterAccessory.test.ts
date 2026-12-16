@@ -6,7 +6,7 @@ import {Capabilities, CommandResponse, State, Unit, WorkMode} from '../src/data'
 import {MelviewMatterAccessory} from '../src/matterAccessory';
 import {Command} from '../src/melviewCommand';
 import {MelviewMitsubishiHomebridgePlatform} from '../src/platform';
-import {SystemMode} from '../src/matterMapping';
+import {FanMode, FanModeSequence, SystemMode, ThermostatRunningMode} from '../src/matterMapping';
 
 const noop = () => undefined;
 const silentLog = {debug: noop, info: noop, warn: noop, error: noop, log: noop, success: noop} as unknown as Logger;
@@ -47,9 +47,17 @@ function device(): Unit {
 
 function platform(command: (first: Command, ...rest: Command[]) => Promise<CommandResponse>,
     log: Logger = silentLog): MelviewMitsubishiHomebridgePlatform {
+    // Composable stand-ins that record which features were asked for.
+    const server = (name: string) => ({with: (...features: string[]) => ({server: name, features})});
     const matter = {
         uuid: {generate: (value: string) => value},
-        deviceTypes: {RoomAirConditioner: {}, TemperatureSensor: {}},
+        deviceTypes: {
+            RoomAirConditioner: {stock: true, with: (...parts: unknown[]) => ({stock: false, parts})},
+            TemperatureSensor: {},
+        },
+        deviceRequirements: {
+            RoomAirConditioner: {ThermostatServer: server('thermostat'), FanControlServer: server('fanControl')},
+        },
         updateAccessoryState: async () => undefined,
     };
     return {
@@ -273,4 +281,105 @@ test('a real change is still obeyed after an echo is ignored', async () => {
     await new Promise(resolve => setImmediate(resolve));
 
     assert.deepEqual(calls, ['PW1']);
+});
+
+function recordingPlatform(unit: Unit) {
+    const calls: string[] = [];
+    const p = platform(async (first, ...rest) => {
+        calls.push([first, ...rest].map(command => command.execute()).join(','));
+        return {error: 'ok', lc: ''} as CommandResponse;
+    });
+    return {calls, controller: new MelviewMatterAccessory(p, unit)};
+}
+
+test('named fan modes reach the unit instead of being ignored', async () => {
+    // Regression: Low/Medium/High were left to a percentage change that Matter never sends.
+    const unit = device();
+    unit.state!.setfan = 6; // start at high, so the first request is a real change
+    const {calls, controller} = recordingPlatform(unit);
+    const fan = controller.buildAccessories()[0].handlers!.fanControl!;
+    await fan.fanModeChange!({fanMode: FanMode.Low});
+    await fan.fanModeChange!({fanMode: FanMode.Medium});
+    await fan.fanModeChange!({fanMode: FanMode.High});
+    await fan.fanModeChange!({fanMode: FanMode.Auto});
+    assert.deepEqual(calls, ['FS1', 'FS3', 'FS6', 'FS0']);
+});
+
+test('a unit that can run in auto gets an AutoMode thermostat and Auto fan', () => {
+    const unit = device();
+    unit.state!.power = 1;
+    unit.state!.setmode = WorkMode.AUTO;
+    unit.state!.automode = 2;
+    unit.state!.setfan = 0;
+    const accessory = new MelviewMatterAccessory(platform(async () => ({} as CommandResponse)), unit)
+        .buildAccessories()[0];
+    const thermostat = accessory.clusters.thermostat as Record<string, unknown>;
+    const fan = accessory.clusters.fanControl as Record<string, unknown>;
+    // The deadband is what asks Homebridge 2.5+ for the AutoMode feature.
+    assert.equal(thermostat.minSetpointDeadBand, 0);
+    assert.equal(thermostat.systemMode, SystemMode.Auto);
+    assert.equal(thermostat.thermostatRunningMode, ThermostatRunningMode.Heat);
+    assert.ok((thermostat.maxCoolSetpointLimit as number) >= (thermostat.maxHeatSetpointLimit as number));
+    assert.ok((thermostat.minCoolSetpointLimit as number) >= (thermostat.minHeatSetpointLimit as number));
+    assert.equal(fan.fanModeSequence, FanModeSequence.OffLowMedHighAuto);
+    assert.equal(fan.fanMode, FanMode.Auto);
+    // Both features are composed in the plugin: Homebridge adds neither once the type is composed.
+    assert.deepEqual(accessory.deviceType, {stock: false, parts: [
+        {server: 'thermostat', features: ['Heating', 'Cooling', 'AutoMode']},
+        {server: 'fanControl', features: ['Auto']},
+    ]});
+});
+
+test('a unit without auto declares none of the AutoMode-only attributes', () => {
+    // Matter refuses to register the accessory if they are set without the feature.
+    const unit = device();
+    unit.capabilities!.hasautomode = 0;
+    unit.capabilities!.hasautofan = 0;
+    const accessory = new MelviewMatterAccessory(platform(async () => ({} as CommandResponse)), unit)
+        .buildAccessories()[0];
+    const thermostat = accessory.clusters.thermostat as Record<string, unknown>;
+    assert.ok(!('minSetpointDeadBand' in thermostat));
+    assert.ok(!('thermostatRunningMode' in thermostat));
+    assert.equal((accessory.clusters.fanControl as Record<string, unknown>).fanModeSequence,
+        FanModeSequence.OffLowMedHigh);
+    assert.deepEqual(accessory.deviceType, {stock: true, with: (accessory.deviceType as {with: unknown}).with});
+});
+
+test('a cool-only unit gets no AutoMode even if it reports auto', () => {
+    const unit = device();
+    unit.capabilities!.hascoolonly = 1;
+    const accessory = new MelviewMatterAccessory(platform(async () => ({} as CommandResponse)), unit)
+        .buildAccessories()[0];
+    assert.ok(!('minSetpointDeadBand' in (accessory.clusters.thermostat as Record<string, unknown>)));
+});
+
+test('a setpoint written in auto uses the auto range', async () => {
+    const unit = device();
+    unit.capabilities!.max = {'1': {min: 10, max: 31}, '3': {min: 16, max: 31}, '8': {min: 19, max: 28}};
+    unit.state!.power = 1;
+    unit.state!.setmode = WorkMode.AUTO;
+    const {calls, controller} = recordingPlatform(unit);
+    const thermostat = controller.buildAccessories()[0].handlers!.thermostat!;
+    await thermostat.occupiedHeatingSetpointChange!({occupiedHeatingSetpoint: 1500});
+    await thermostat.occupiedCoolingSetpointChange!({occupiedCoolingSetpoint: 3000});
+    assert.deepEqual(calls, ['TS19', 'TS28']);
+});
+
+test('choosing Auto in Home switches the unit to auto', async () => {
+    const {calls, controller} = recordingPlatform(device());
+    await controller.buildAccessories()[0].handlers!.thermostat!.systemModeChange!({systemMode: SystemMode.Auto});
+    assert.deepEqual(calls, ['PW1,MD8']);
+});
+
+test('without deviceRequirements to compose them, no Auto features are offered', () => {
+    // Declaring the AutoMode-only attributes on the stock type would make Matter refuse the accessory.
+    const p = platform(async () => ({} as CommandResponse));
+    delete (p.api.matter as unknown as {deviceRequirements?: unknown}).deviceRequirements;
+    const accessory = new MelviewMatterAccessory(p, device()).buildAccessories()[0];
+    const thermostat = accessory.clusters.thermostat as Record<string, unknown>;
+    assert.ok(!('minSetpointDeadBand' in thermostat));
+    assert.ok(!('thermostatRunningMode' in thermostat));
+    assert.equal((accessory.clusters.fanControl as Record<string, unknown>).fanModeSequence,
+        FanModeSequence.OffLowMedHigh);
+    assert.equal((accessory.deviceType as {stock?: boolean}).stock, true);
 });

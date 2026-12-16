@@ -16,7 +16,7 @@ Full installation, configuration, and troubleshooting for **homebridge-mitsubish
 - [Local development](#local-development)
 
 ## Requirements
-- **Homebridge** `>= 2.3.0` with **Matter enabled** on the bridge this plugin runs on (see [Enabling Matter](#enabling-matter))
+- **Homebridge** `>= 2.5.0` with **Matter enabled** on the bridge this plugin runs on (see [Enabling Matter](#enabling-matter))
 - **Node.js** `22` or `24`
 - A **Mitsubishi Wi-Fi Control / MELView** account with your units already added in the app
 - Network reachability from the Homebridge host to each unit's LAN IP (see [Network notes](#network-notes))
@@ -70,7 +70,7 @@ Home; you can rename those in Home's accessory settings.
 
 ## Installation
 **Config UI (recommended)**
-1. Install [Homebridge](https://homebridge.io/) `2.3+`.
+1. Install [Homebridge](https://homebridge.io/) `2.5+`.
 2. Search for **`homebridge-mitsubishi-ac-au-nz`** and install it.
 3. Enter your Mitsubishi Wi-Fi Control account credentials.
 4. [Enable Matter](#enabling-matter) and restart Homebridge.
@@ -137,7 +137,7 @@ Add the platform to your Homebridge `config.json`:
 | `dry` | No | `false` | Map supported units' dry mode to Matter `SystemMode.Dry` (best-effort; see [Known limitations](#known-limitations)). |
 | `outdoorTemperature` | No | `false` | Expose a separate Matter outdoor temperature sensor. Missing readings show as unknown; the tile persists across restarts. Leave disabled for units without an outdoor reading. |
 | `pollInterval` | No | `10` | Seconds between MELView state refreshes (range `5`–`120`). Commands update instantly, so this only catches changes made outside Apple Home (e.g. the wall remote). Higher is gentler on the MELView API. |
-| `energy` | No | `true` | Publish cumulative Matter energy usage for units that report MELView Energy Monitoring. Requires Homebridge 2.3+; see [energy-reporting.md](energy-reporting.md). |
+| `energy` | No | `true` | Publish cumulative Matter energy usage for units that report MELView Energy Monitoring. See [energy-reporting.md](energy-reporting.md). |
 
 > [!TIP]
 > **Outdoor temperature tile:** Apple Home pools every temperature sensor in a room into that room's climate summary. If the outdoor sensor sits in the same room as the indoor unit, it pulls that room's average toward the outdoor reading. Assign the outdoor tile to a different room if that bothers you — the AC's own current-temperature reading is unaffected either way.
@@ -152,7 +152,7 @@ Earlier versions of this plugin published over HAP. On the first launch after up
 - **Matter is experimental** — Homebridge's Matter support is still stabilising; behaviour may change with Homebridge updates.
 - **Swing / vane direction is not exposed** — Homebridge's Matter FanControl wrapper has no swing (`rockSetting`) control handler, so swing was dropped in the Matter migration.
 - **Dry mode is best-effort** — maps to Matter `SystemMode.Dry`; how Apple Home renders it is not guaranteed across iOS versions.
-- **No Auto mode or Auto fan in Home.** Homebridge's Matter air conditioner has no Auto features, and Matter refuses the accessory if they're used. A unit running in auto shows as heating or cooling. Auto fan is shown as 0%, and setting the slider to 0% selects it.
+- **Auto mode has a single target.** Mitsubishi auto keeps one setpoint, so Home shows equal heating and cooling setpoints, and moving either sets that one target. Auto mode and Auto fan need Homebridge 2.5+, and only appear on units that report them.
 - **Units without auto fan** use the lowest supported speed when the slider is set to 0%; use the AC power control to turn the unit off.
 - **Energy is cumulative only, hourly, and estimated** — MELView has no live power reading, usage lags by up to an hour, and bridged accessories may only count toward the whole-home total in Apple Home. Disable with `"energy": false`. See [energy-reporting.md](energy-reporting.md).
 - **Internet required** — MELView authentication is needed for normal operation; this is not offline-only control.
