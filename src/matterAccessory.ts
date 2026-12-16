@@ -15,7 +15,7 @@ import {
     energyPollStartDate,
     parseHourlyUsage,
 } from './energy';
-import {hasAutoFan} from './fanMapping';
+import {fanCodeForLevel, hasAutoFan} from './fanMapping';
 import {
     AUTO_SETPOINT_DEADBAND,
     autoModeLimits,
@@ -200,7 +200,7 @@ export class MelviewMatterAccessory {
                 fanControl: {
                     percentSettingChange: (a: {percentSetting: number | null}) =>
                         this.isEcho('percentSetting', a.percentSetting) ? undefined :
-                            this.applyFanPercent(a.percentSetting),
+                            this.applyFanPercentWrite(a.percentSetting),
                     fanModeChange: (a: {fanMode: number}) =>
                         this.isEcho('fanMode', a.fanMode) ? undefined : this.applyFanMode(a.fanMode),
                 },
@@ -378,21 +378,40 @@ export class MelviewMatterAccessory {
         return clampToRange(rounded, mode === WorkMode.HEAT ? limits.heat : limits.cool);
     }
 
-    private applyFanPercent(percent: number | null): Promise<void> {
+    private applyFanPercent(percent: number): Promise<void> {
         const code = percentToFanCode(percent, this.device.capabilities);
         return this.command(new CommandFanCode(code, this.device, this.platform));
     }
 
     /**
+     * A controller's percentSetting write. Per the spec, writing null means
+     * "leave the speed alone", so it must not become a command; selecting auto
+     * fan for it, as 0% does, would change the unit when nothing was asked.
+     * Home gets the real state back instead.
+     */
+    private applyFanPercentWrite(percent: number | null): Promise<void> {
+        if (percent === null) {
+            return this.pushAcState();
+        }
+        return this.applyFanPercent(percent);
+    }
+
+    /**
      * A named fan mode, as Siri and some controllers set it. Matter does not
      * follow a fan mode write with a percentage of its own, so Low, Medium and
-     * High (and On) are sent here as the unit's lowest, middle and highest
-     * stage; they used to be ignored, so asking for "low" did nothing.
+     * High are sent here as the unit's lowest, middle and highest stage; they
+     * used to be ignored, so asking for "low" did nothing.
      *
      * MELView has no "fan stopped while running" state. Off, Auto and Smart
      * select auto fan where supported, otherwise the lowest supported speed.
+     * The deprecated On means "the fan running", which on a unit with auto fan
+     * is auto rather than full speed: a controller turning the fan "on" must
+     * not send the unit to its top speed.
      */
     private applyFanMode(fanMode: number): Promise<void> {
+        if (fanMode === FanMode.On && this.autoFan) {
+            return this.applyFanPercent(0);
+        }
         const code = fanModeToFanCode(fanMode, this.device.capabilities);
         if (code !== undefined) {
             return this.command(new CommandFanCode(code, this.device, this.platform));
@@ -487,11 +506,29 @@ export class MelviewMatterAccessory {
         return this.energyKnown ? {energy: Math.round(cumulativeWh(this.energyLedger) * 1000)} : null;
     }
 
+    /**
+     * In Matter a percentSetting of 0 means the fan is off. Auto fan must not
+     * be shown that way: a controller that sees a running AC with its fan off
+     * may "turn the fan on", which means a speed, and the default is 100% - the
+     * unit's top stage. So in Auto the setting is null, as the spec requires,
+     * and the current speed, which MELView does not report in auto, is shown as
+     * the lowest stage while the unit is running.
+     */
     private fanState(): FanControlState {
+        const sequence = this.autoFan ? FanModeSequence.OffLowMedHighAuto : FanModeSequence.OffLowMedHigh;
+        if (this.autoFan && this.state.setfan === 0) {
+            const lowest = fanCodeToPercent(fanCodeForLevel('low', this.device.capabilities), this.device.capabilities);
+            return {
+                fanMode: FanMode.Auto,
+                fanModeSequence: sequence,
+                percentSetting: null,
+                percentCurrent: this.state.power === 1 ? lowest : 0,
+            };
+        }
         const percent = fanCodeToPercent(this.state.setfan, this.device.capabilities);
         return {
             fanMode: fanCodeToFanMode(this.state.setfan, this.device.capabilities, this.autoFan),
-            fanModeSequence: this.autoFan ? FanModeSequence.OffLowMedHighAuto : FanModeSequence.OffLowMedHigh,
+            fanModeSequence: sequence,
             percentSetting: percent,
             percentCurrent: percent,
         };

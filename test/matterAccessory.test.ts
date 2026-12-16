@@ -383,3 +383,49 @@ test('without deviceRequirements to compose them, no Auto features are offered',
         FanModeSequence.OffLowMedHigh);
     assert.equal((accessory.deviceType as {stock?: boolean}).stock, true);
 });
+
+test('auto fan is never shown as a fan that is off', () => {
+    // Regression for "it set the heat pump to max fan": 1.5.x showed auto fan as
+    // fanMode Off at 0%, which in Matter means the fan is off. A controller that
+    // "turns the fan on" from there asks for 100%, the unit's top stage.
+    const unit = device();
+    unit.state!.power = 1;
+    unit.state!.setfan = 0;
+    const fan = new MelviewMatterAccessory(platform(async () => ({} as CommandResponse)), unit)
+        .buildAccessories()[0].clusters.fanControl as Record<string, unknown>;
+    assert.equal(fan.fanMode, FanMode.Auto);
+    // The spec: in Auto, percentSetting shall be null.
+    assert.equal(fan.percentSetting, null);
+    assert.equal(fan.percentCurrent, 20, 'a running unit shows its lowest stage, not 0');
+
+    unit.state!.power = 0;
+    const off = new MelviewMatterAccessory(platform(async () => ({} as CommandResponse)), unit)
+        .buildAccessories()[0].clusters.fanControl as Record<string, unknown>;
+    assert.equal(off.percentCurrent, 0);
+});
+
+test('a null speed write leaves the unit alone', async () => {
+    // The spec: writing null to percentSetting means "no change".
+    const unit = device();
+    unit.state!.setfan = 3;
+    const {calls, controller} = recordingPlatform(unit);
+    await controller.buildAccessories()[0].handlers!.fanControl!.percentSettingChange!({percentSetting: null});
+    assert.deepEqual(calls, []);
+});
+
+test('fan mode On selects auto fan rather than the top speed', async () => {
+    const unit = device();
+    unit.state!.setfan = 3;
+    const {calls, controller} = recordingPlatform(unit);
+    await controller.buildAccessories()[0].handlers!.fanControl!.fanModeChange!({fanMode: FanMode.On});
+    assert.deepEqual(calls, ['FS0']);
+});
+
+test('fan mode On picks the top speed only on a unit without auto fan', async () => {
+    const unit = device();
+    unit.capabilities!.hasautofan = 0;
+    unit.state!.setfan = 3;
+    const {calls, controller} = recordingPlatform(unit);
+    await controller.buildAccessories()[0].handlers!.fanControl!.fanModeChange!({fanMode: FanMode.On});
+    assert.deepEqual(calls, ['FS6']);
+});

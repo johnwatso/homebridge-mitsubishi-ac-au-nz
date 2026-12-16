@@ -19,6 +19,18 @@ All notable changes to this project are documented here. This project follows
 - **Low, Medium and High fan modes did nothing.** They were left to a percentage
   change that Matter never sends, so asking Siri or a controller for "low" was
   ignored. They now select the unit's lowest, middle and highest stage.
+- **Auto fan looked like a fan that was off, which could send the unit to full
+  speed.** In Matter a fan percentage of 0 means the fan is off, and 1.5.x
+  showed auto fan as fan mode Off at 0%. A controller that "turns the fan on"
+  from there asks for a speed, by default 100%, which the plugin sent as the
+  unit's top stage. This is the most likely cause of reports that the plugin
+  set the heat pump to maximum fan. Auto fan is now the Auto fan mode with a
+  null percentage, as the spec requires, and a running unit's current speed
+  shows as its lowest stage rather than 0.
+- **The deprecated On fan mode selects auto fan** on units that have it,
+  rather than the top speed.
+- **A null fan percentage write no longer changes the unit.** The spec says it
+  means "no change"; it used to select auto fan.
 - **A three-stage unit's medium speed read as High.** Fan modes are now worked
   out by stage instead of by percentage, so 67% is Medium.
 
