@@ -31,6 +31,10 @@ All notable changes to this project are documented here. This project follows
   rather than the top speed.
 - **A null fan percentage write no longer changes the unit.** The spec says it
   means "no change"; it used to select auto fan.
+- **One temperature change could be sent twice.** With AutoMode, Matter keeps
+  the cooling setpoint at or above the heating one, so raising heating past
+  cooling moves cooling too, and that second change became a second command. A
+  setpoint the unit already has is no longer sent again.
 - **A three-stage unit's medium speed read as High.** Fan modes are now worked
   out by stage instead of by percentage, so 67% is Medium.
 
@@ -46,7 +50,8 @@ All notable changes to this project are documented here. This project follows
   endpoint, so Apple Home should keep its room and automations, and from the
   next start it is restored from cache with both features.
 - The plugin's own guard against echoing its state pushes back as commands
-  stays. Homebridge 2.5.1 filters those echoes itself, but 2.5.0 does not.
+  stays. Homebridge 2.5.1 filters those echoes itself, but 2.5.0 does not;
+  on 2.5.0 the guard caught every echo in testing and nothing looped.
 
 ## [1.5.4] - 2026-10-20
 

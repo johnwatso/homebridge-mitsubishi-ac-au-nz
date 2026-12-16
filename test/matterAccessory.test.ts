@@ -429,3 +429,17 @@ test('fan mode On picks the top speed only on a unit without auto fan', async ()
     await controller.buildAccessories()[0].handlers!.fanControl!.fanModeChange!({fanMode: FanMode.On});
     assert.deepEqual(calls, ['FS6']);
 });
+
+test('a setpoint the unit already has is not sent again', async () => {
+    // With AutoMode, raising heating past cooling makes Matter raise cooling to
+    // match, and that second change reaches the cooling handler too.
+    const unit = device();
+    unit.state!.power = 1;
+    unit.state!.setmode = WorkMode.HEAT;
+    unit.state!.settemp = '23';
+    const {calls, controller} = recordingPlatform(unit);
+    const thermostat = controller.buildAccessories()[0].handlers!.thermostat!;
+    await thermostat.occupiedHeatingSetpointChange!({occupiedHeatingSetpoint: 2500});
+    await thermostat.occupiedCoolingSetpointChange!({occupiedCoolingSetpoint: 2500});
+    assert.deepEqual(calls, ['TS25']);
+});

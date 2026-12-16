@@ -298,7 +298,7 @@ export class MelviewMatterAccessory {
      * Queues work that builds its commands only once the commands ahead of it
      * have been sent, so it can read the state they left behind.
      */
-    private queueCommands(build: () => [Command, ...Command[]]): Promise<void> {
+    private queueCommands(build: () => Command[]): Promise<void> {
         // A real request makes every outstanding echo expectation stale: the
         // state it was recorded from is about to change. Without this, a quick
         // on-then-off would see the second change swallowed as an echo of the
@@ -316,8 +316,13 @@ export class MelviewMatterAccessory {
         return task;
     }
 
-    private async executeCommand(commands: [Command, ...Command[]]): Promise<void> {
+    private async executeCommand(commands: Command[]): Promise<void> {
         const [first, ...rest] = commands;
+        if (!first) {
+            // Nothing to send; still give Home the real state.
+            await this.pushAcState();
+            return;
+        }
         const response = await this.platform.melviewService?.command(first, ...rest);
         if (response && this.device.state) {
             // The request succeeded. Apply the requested values first so an
@@ -355,9 +360,17 @@ export class MelviewMatterAccessory {
         // Home may queue a mode change and a temperature change together, so
         // the mode this setpoint lands in is only known once the commands ahead
         // of it have been sent. Resolve the limits then, not now.
-        return this.queueCommands(() => [
-            new CommandTemperature(this.clampSetpoint(requested, written), this.device, this.platform),
-        ]);
+        return this.queueCommands(() => {
+            const target = this.clampSetpoint(requested, written);
+            // Already the unit's setpoint, so there is nothing to send. With
+            // AutoMode, Matter itself moves the other setpoint to keep cooling
+            // at or above heating, and that change reaches this handler too,
+            // straight after the command that caused it.
+            if (target === Number.parseFloat(this.state.settemp)) {
+                return [];
+            }
+            return [new CommandTemperature(target, this.device, this.platform)];
+        });
     }
 
     /**
