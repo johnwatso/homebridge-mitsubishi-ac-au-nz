@@ -5,6 +5,13 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-17
+
+The first stable release since 1.4.0. Coming from 1.4.x, this is the move from
+HAP to native Matter: the plugin removes its old HAP accessories, and the Matter
+bridge has to be paired in Apple Home. See [1.5.0](#150---2026-10-19) and
+[Migrating from the HAP version](docs/setup.md#migrating-from-the-hap-version).
+
 ### Added
 - **Local control over ECHONET Lite.** MAC-568 and MAC-578 adaptors with
   EchonetLite switched on (Wi-Fi Control app, Edit unit) now get power, mode,
@@ -377,6 +384,8 @@ Not published to npm. See the
 and [what changed vs the original](docs/modernization.md) for the fork's
 Homebridge 2.0 modernisation and the HAP→Matter migration.
 
+[1.7.0]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.7.0
+[1.6.0]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.6.0
 [1.5.4]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.5.4
 [1.5.3]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.5.3
 [1.5.2]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.5.2
