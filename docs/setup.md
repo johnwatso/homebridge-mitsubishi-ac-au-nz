@@ -25,39 +25,29 @@ Full installation, configuration, and troubleshooting for **homebridge-mitsubish
 > Capabilities (modes, fan stages, dry) are read per-unit from MELView, so the controls you see match what each unit actually supports. Known-working hardware includes MSZ-GL71VGD, MSZ-GL35VGD, and MSZ-AP25VGD with the MAC-568IF-E Wi-Fi module; other models in the Wi-Fi Control app are likely to work too.
 
 ## How it works
-Control is **MELView-assisted with a local fast path**. For each command the plugin:
+Commands and status go one of two ways:
 
-1. Authenticates with your MELView account and sends the command through MELView.
-2. Receives a local command token in the response.
-3. Fires a direct LAN request to the unit's Wi-Fi module using that token:
+- **ECHONET Lite, locally.** On MAC-568 and MAC-578 adaptors with EchonetLite switched on, power, mode, whole-degree setpoints and fan speed go straight to the unit and apply at once, and the unit is read every 5 seconds. See [Network notes](#network-notes).
+- **MELView, through the cloud.** The fallback, and the route for what ECHONET Lite cannot do (half-degree setpoints). MELView delivers a command on the unit's next check-in, about 30 seconds later. The plugin polls it for what ECHONET Lite does not report (a half-degree setpoint, which way Auto is running, faults): at `pollInterval`, or once a minute while the unit answers locally. Setpoint limits come from MELView at startup, and energy every 15 minutes.
 
-   ```text
-   http://<unit-local-ip>/smart
-   ```
+Every MELView call carries `v: 5`, the API version the Wi-Fi Control app sends. This is load-bearing, not cosmetic: MELView accepts an older `v` on a command, answers `error: "ok"`, and then never delivers it to the unit.
 
-Every call carries `v: 5`, the API version the Wi-Fi Control app sends. This is load-bearing, not cosmetic: MELView accepts an older `v` on a command, answers `error: "ok"`, and then never delivers it to the unit.
+Like the Wi-Fi Control app, the plugin also asks MELView for a local command token with each MELView command, and posts it to the unit:
 
-The LAN request is only an accelerator — MELView delivers the command on the unit's own poll whether or not a token was issued. The plugin asks for a token on the same condition the app uses (a known local IP on an adaptor that supports it), and if the LAN request fails it pauses that unit's fast path for 15 minutes rather than paying for a doomed request every time. Commands keep working either way; they just arrive on the unit's poll instead of instantly.
+```text
+http://<unit-local-ip>/smart
+```
 
-The fast path does not work everywhere, and the log now names the address it tried so you can tell why:
+The adaptor takes that only from a device on its own subnet. From anywhere else, including requests a router relays for you, it answers `HTTP 403 Forbidden`, even to a plain `GET`. A refusal is settled rather than transient, so the plugin stops asking for that unit until the bridge restarts. A timeout or `ECONNREFUSED` means the host cannot reach the unit at all; the plugin pauses for 15 minutes and tries again. Either way the command still arrives through MELView.
 
-- **A timeout or `ECONNREFUSED`** — the host cannot reach the unit. On a segmented network, allow Homebridge to reach the unit's IP on port 80. The plugin pauses that unit's fast path for 15 minutes and tries again, since an unreachable host may just be briefly off the network.
-- **`HTTP 403 Forbidden` (or `401`)** — the adaptor answered and declined. A refusal is settled rather than transient, so the plugin stops using the fast path for that unit until the bridge restarts instead of asking again every command.
+To confirm it is the adaptor answering, and not a firewall or some other device holding that IP, compare a path that cannot exist:
 
-  To confirm it is the adaptor replying, and not a firewall or some other device holding that IP, ask it for a path that cannot exist and compare:
+```bash
+curl -i http://<unit-local-ip>/nope
+curl -i http://<unit-local-ip>/smart
+```
 
-  ```bash
-  curl -i http://<unit-local-ip>/nope
-  curl -i http://<unit-local-ip>/smart
-  ```
-
-  A MAC-568IF-E answers the unknown path `404 Not Found` as `text/plain`, and `/smart` `403 Forbidden` as `text/html` with `Connection: close` — path-aware replies, with no `Server` header, from a bare embedded server. A firewall or proxy would announce itself in a `Server` header and usually serve HTML for both. It refuses `/smart` on `GET`, `POST` and `OPTIONS` alike, so it is not a matter of the method used.
-
-  One MAC-568IF-E was observed refusing `/smart` this way from hosts on a **different subnet from the unit**, while remaining fully reachable on port 80. If your Homebridge host and your units are on different VLANs, that is the likeliest reason; to test it, repeat the `curl` above from a host on the unit's own subnet. The Wi-Fi Control app only ever issues local requests from a phone on the same network, and its bundle makes no local request at all for `mac568`/`mac578`, so there is no vendor behaviour to compare against here.
-
-Either way the unit still follows commands over MELView delivery; only the speed is lost.
-
-This isn't fully offline local control — MELView is still used for login, discovery, and authorization — but the LAN hop makes commands feel far snappier than cloud-only integrations, and the plugin applies the unit's returned state immediately so the tile reflects reality without waiting for the next poll.
+The adaptor answers the unknown path `404 Not Found` as `text/plain`, and `/smart` `403 Forbidden` as `text/html`, with no `Server` header. A firewall or proxy would usually announce itself in a `Server` header.
 
 The plugin exposes each unit as a Matter `RoomAirConditioner` (OnOff + Thermostat + FanControl), plus an optional `TemperatureSensor` for outdoor temperature.
 
@@ -134,10 +124,11 @@ Add the platform to your Homebridge `config.json`:
 | `platform` | Yes | — | Must be `MitsubishiAUNZ`. |
 | `user` | Yes | — | Mitsubishi Wi-Fi Control / MELView account email. |
 | `password` | Yes | — | Mitsubishi Wi-Fi Control / MELView account password. |
+| `autoMode` | No | `false` | Offer the unit's Auto mode in Home. Off by default because Apple Home sends a choice of Auto on an air conditioner as Cool (see [Known limitations](#known-limitations)). |
 | `dry` | No | `false` | Map supported units' dry mode to Matter `SystemMode.Dry` (best-effort; see [Known limitations](#known-limitations)). |
 | `outdoorTemperature` | No | `false` | Expose a separate Matter outdoor temperature sensor. Missing readings show as unknown; the tile persists across restarts. Leave disabled for units without an outdoor reading. |
-| `pollInterval` | No | `10` | Seconds between MELView state refreshes (range `5`–`120`). Commands update instantly, so this only catches changes made outside Apple Home (e.g. the wall remote). Higher is gentler on the MELView API. |
-| `energy` | No | `true` | Publish cumulative Matter energy usage for units that report MELView Energy Monitoring. See [energy-reporting.md](energy-reporting.md). |
+| `pollInterval` | No | `10` | Seconds between MELView state refreshes (range `5`–`120`). Commands update instantly, so this only catches changes made outside Apple Home (e.g. the wall remote). Higher is gentler on the MELView API. While a unit answers ECHONET Lite, it is read locally every 5 seconds and MELView only once a minute. |
+| `energy` | No | `true` | Publish cumulative Matter energy usage for units that report MELView Energy Monitoring, and live power for units under local control. See [energy-reporting.md](energy-reporting.md). |
 
 > [!TIP]
 > **Outdoor temperature tile:** Apple Home pools every temperature sensor in a room into that room's climate summary. If the outdoor sensor sits in the same room as the indoor unit, it pulls that room's average toward the outdoor reading. Assign the outdoor tile to a different room if that bothers you — the AC's own current-temperature reading is unaffected either way.
@@ -152,18 +143,32 @@ Earlier versions of this plugin published over HAP. On the first launch after up
 - **Matter is experimental** — Homebridge's Matter support is still stabilising; behaviour may change with Homebridge updates.
 - **Swing / vane direction is not exposed** — Homebridge's Matter FanControl wrapper has no swing (`rockSetting`) control handler, so swing was dropped in the Matter migration.
 - **Dry mode is best-effort** — maps to Matter `SystemMode.Dry`; how Apple Home renders it is not guaranteed across iOS versions.
-- **Auto mode has a single target.** Mitsubishi auto keeps one setpoint, so Home shows equal heating and cooling setpoints, and moving either sets that one target. Auto mode and Auto fan need Homebridge 2.5+, and only appear on units that report them.
+- **Auto mode is hidden by default.** Apple Home treats a Matter air conditioner as a heater-cooler with no Auto, and sends a choice of Auto as Cool (Apple feedback FB25164477). A unit put in auto at the wall or in the app is shown as heating or cooling, whichever it is doing. With `"autoMode": true`, Mitsubishi auto keeps one setpoint, so Home shows equal heating and cooling setpoints, and moving either sets that one target. Auto mode and Auto fan need Homebridge 2.5+, and only appear on units that report them.
+- **Changing what an accessory offers re-registers it.** Turning Auto on or off, or live power (local control with energy on), changes the accessory's shape, and Homebridge registers it again under the same identity and endpoint, so Home keeps it as the same accessory, in its room and with its name. Apple Home also keeps the controls it learned when it first added the accessory: after updating to a version that hides Auto, Home still offers Auto on an accessory it already had, until that accessory is added again. On Homebridge 2.5.0, the first start after such a change can stop the bridge's Matter server (`Required dependency NodeActivity is not available` in the log); restart once more and it comes up normally. Homebridge 2.5.1 does not have this problem.
 - **Units without auto fan** use the lowest supported speed when the slider is set to 0%; use the AC power control to turn the unit off.
-- **Energy is cumulative only, hourly, and estimated** — MELView has no live power reading, usage lags by up to an hour, and bridged accessories may only count toward the whole-home total in Apple Home. Disable with `"energy": false`. See [energy-reporting.md](energy-reporting.md).
+- **Energy is hourly, and live power is an average** — MELView usage lags by up to an hour. Live power needs local control and comes from the unit's meter, which counts in 0.1 kWh steps, so it updates every few minutes rather than every second. Bridged accessories may only count toward the whole-home total in Apple Home. Disable with `"energy": false`. See [energy-reporting.md](energy-reporting.md).
 - **Internet required** — MELView authentication is needed for normal operation; this is not offline-only control.
 
 ## Network notes
-> [!IMPORTANT]
-> This plugin is **not fully local-only.** It uses MELView for login, discovery, status polling, and command authorization; only the per-command follow-up goes directly to the unit over your LAN.
+### Local control (ECHONET Lite)
+MAC-568 and MAC-578 Wi-Fi adaptors speak ECHONET Lite, an open local protocol. With it, the plugin sends power, mode, whole-degree setpoints and fan speed straight to the unit, where they apply at once, and reads the unit every 5 seconds. Through MELView, a change waits for the unit's next check-in, about 30 seconds.
 
-If the Homebridge host cannot reach a unit's LAN IP, that unit's commands fall back to MELView delivery, which is slower but reliable. The fallback is per-unit and logged.
+To use it:
+1. In the Wi-Fi Control app, open the unit's **Edit unit** page and switch **EchonetLite** on.
+2. Leave **Local Control (ECHONET Lite)** on in the plugin settings (the default). The plugin listens on UDP port 3610, so no other app on the Homebridge host may use it.
 
-For best results, the Homebridge host should be able to reach each Wi-Fi module's local IP. If Homebridge and your heat pumps are on different VLANs, allow traffic from Homebridge to the modules.
+The log says which way each unit goes at startup: `Talking to <room> directly over ECHONET Lite`, or why not. MELView is still used for login, discovery, setpoint limits, which way Auto is running, faults and energy, and it takes over whenever the unit stops answering locally. While the unit answers, MELView is polled once a minute, and what it still sends skips the `/smart` shortcut described above. ECHONET Lite has whole-degree setpoints only, so a half-degree setpoint goes through MELView, while the rest of the same change goes locally.
+
+### Homebridge and the unit on different networks
+The adaptor only answers requests from its own subnet. It ignores ECHONET Lite from other subnets, and it refuses MELView's direct LAN command (`/smart`, HTTP 403) from anywhere but a real device on its subnet, including requests your router relays for you. If Homebridge and the units are on different VLANs, there are two ways to get local control:
+
+- **Give the Homebridge host an address on the units' network** (a second interface or VLAN). Everything works, but devices on that network can then reach the host directly.
+- **Relay ECHONET Lite through the router.** Three rules, shown here for UniFi, with Homebridge at `10.11.1.240`, the unit at `10.11.3.251` and the router's address on the units' network `10.11.3.254`:
+  1. A **masquerade** (source NAT) rule on the units' network for UDP from Homebridge to the unit, port 3610, so the request seems to come from the unit's own subnet.
+  2. A **destination NAT** rule on the units' network for UDP from the unit to the router, port 3610, translated to Homebridge, port 3610. The adaptor answers from port 49153 rather than the port it was asked on, so the router cannot match the answer to the request by itself.
+  3. A **firewall** rule allowing UDP from the unit to Homebridge, port 3610.
+
+Without local control, everything goes through MELView, which works on any network but is slower.
 
 ## Troubleshooting
 - **`Matter is not enabled for this bridge`** — add a `matter` block to the bridge this plugin runs on; see [Enabling Matter](#enabling-matter). If the plugin is in a child bridge, the block must go inside its `_bridge` settings, not on the main bridge — see [Running in a child bridge](#running-in-a-child-bridge).

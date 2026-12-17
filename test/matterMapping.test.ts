@@ -16,6 +16,7 @@ import {
     occupiedSetpoints,
     percentToFanCode,
     runningModeFor,
+    runningStateFor,
     SystemMode,
     systemModeToCommand,
     ThermostatRunningMode,
@@ -52,6 +53,12 @@ test('auto work mode shows as heat or cool, since the thermostat has no AutoMode
     const auto = {power: 1, setmode: WorkMode.AUTO, settemp: '22'};
     assert.equal(workModeToSystemMode({...auto, roomtemp: '19'} as State), SystemMode.Heat);
     assert.equal(workModeToSystemMode({...auto, roomtemp: '25'} as State), SystemMode.Cool);
+});
+
+test('with Auto hidden, a unit in auto shows the way MELView says it is working', () => {
+    const auto = {power: 1, setmode: WorkMode.AUTO, settemp: '22', roomtemp: '19'};
+    assert.equal(workModeToSystemMode({...auto, automode: 3} as State), SystemMode.Cool, 'cooling, though the room is below the setpoint');
+    assert.equal(workModeToSystemMode({...auto, automode: 2, roomtemp: '25'} as State), SystemMode.Heat);
 });
 
 test('inbound systemMode maps to power + work mode', () => {
@@ -211,6 +218,21 @@ test('running mode says which way the unit is working, including in auto', () =>
     assert.equal(runningModeFor({...on, setmode: WorkMode.AUTO, automode: 0}), ThermostatRunningMode.Off);
     assert.equal(runningModeFor({...on, setmode: WorkMode.FAN}), ThermostatRunningMode.Off);
     assert.equal(runningModeFor({power: 0, setmode: WorkMode.HEAT} as State), ThermostatRunningMode.Off);
+    assert.equal(runningModeFor({...on, setmode: WorkMode.HEAT, standby: 1}), ThermostatRunningMode.Off);
+});
+
+test('running state is heating, cooling or idle, and idle while the unit holds off', () => {
+    const on = {power: 1, standby: 0} as State;
+    const idle = {heat: false, cool: false, fan: false};
+    assert.deepEqual(runningStateFor({...on, setmode: WorkMode.HEAT}), {heat: true, cool: false, fan: true});
+    assert.deepEqual(runningStateFor({...on, setmode: WorkMode.COOL}), {heat: false, cool: true, fan: true});
+    assert.deepEqual(runningStateFor({...on, setmode: WorkMode.DRY}), {heat: false, cool: true, fan: true});
+    assert.deepEqual(runningStateFor({...on, setmode: WorkMode.FAN}), {heat: false, cool: false, fan: true});
+    assert.deepEqual(runningStateFor({...on, setmode: WorkMode.AUTO, automode: 2}), {heat: true, cool: false, fan: true});
+    assert.deepEqual(runningStateFor({...on, setmode: WorkMode.AUTO, automode: 3}), {heat: false, cool: true, fan: true});
+    // Defrosting or warming up: MELView's standby.
+    assert.deepEqual(runningStateFor({...on, setmode: WorkMode.HEAT, standby: 1}), idle);
+    assert.deepEqual(runningStateFor({...on, power: 0, setmode: WorkMode.HEAT}), idle);
 });
 
 test('auto limits keep cooling at or above heating, as AutoMode requires', () => {

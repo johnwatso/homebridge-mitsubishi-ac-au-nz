@@ -5,7 +5,64 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Added
+- **Local control over ECHONET Lite.** MAC-568 and MAC-578 adaptors with
+  EchonetLite switched on (Wi-Fi Control app, Edit unit) now get power, mode,
+  whole-degree setpoints and fan speed straight over the network, where they
+  apply at once instead of on the unit's next MELView check-in, about 30 s
+  later. The unit is read locally every 5 seconds, so changes made at the wall
+  reach Home quickly too. MELView stays the fallback: it takes over when the
+  unit stops answering, and it carries half-degree setpoints, which ECHONET
+  Lite cannot express. A value just sent is held in Home until the unit reports
+  it, so a reading that has not caught up cannot flip Home back. On by default;
+  turn it off with `"echonet": false`. See the setup guide for units on another
+  VLAN.
+- **Less MELView traffic while a unit answers locally.** MELView is then asked
+  for the unit's state once a minute instead of every `pollInterval`, as it
+  only adds what ECHONET Lite does not read (a half-degree setpoint, which way
+  Auto is running, faults). What MELView still sends skips its `/smart` LAN
+  shortcut, which has nothing to add and which a unit on another subnet
+  refuses with a needless warning. Both return to normal if the unit stops
+  answering locally.
+- **Live power in Home's energy view.** A unit under local control reports its
+  own energy meter, and the plugin publishes the draw it shows as Matter
+  ElectricalPowerMeasurement: 0 W while off, otherwise the average of the
+  meter's last 0.1 kWh step over the time it took, so it moves every few
+  minutes. It is unknown until the meter has stepped twice after switching on,
+  and while the unit cannot be read. Off with `"energy": false`.
+- **Heating, cooling or idle.** The thermostat now reports what the unit is
+  doing (Matter thermostatRunningState), and idle while MELView says it holds
+  off, as when it defrosts or warms up.
+- **No Response when the unit cannot be reached.** When the unit answers
+  neither ECHONET Lite nor MELView (three failed polls in a row, or MELView
+  reporting `COMM`, "This unit is not communicating"), the heat pump and its
+  outdoor sensor are marked unreachable, which Home shows as not responding,
+  instead of the last known state. They come back as soon as either answers.
+
+### Changed
+- **Auto mode is hidden by default.** Apple Home sends a choice of Auto on an
+  air conditioner as Cool (FB25164477), so the thermostat no longer offers it.
+  A unit put in auto elsewhere shows as heating or cooling, from MELView's
+  `automode`. Bring Auto back with `"autoMode": true`. Auto fan stays.
+- **Home's changes are sent as one command.** Apple Home sends one tap as
+  several writes (on, then Heat, then 22°). They are now collected for 0.8 s
+  and sent together, so the unit gets `PW1,MD1,TS22` once instead of three
+  commands, and Home is answered at once rather than after MELView replies. A
+  command that fails is logged, and Home is shown the unit's real state again.
+
+### Upgrading
+- Hiding Auto, and live power on a unit under local control, change the
+  accessory's shape, so Homebridge registers it again under the same identity.
+  Apple Home keeps the modes it learned when it first added the accessory, so
+  Auto stays in Home's mode list on an existing accessory until it is added
+  again. On Homebridge 2.5.0,
+  the first start after updating can stop the bridge's Matter server
+  (`Required dependency NodeActivity is not available`); restart once more.
+  Homebridge 2.5.1 does not have this problem.
+
 ### Fixed
+- **Auto fan shown at 20% coming back from Home was taken as a request for the
+  lowest speed.** It is now recognised as the plugin's own state.
 - **Apple Home greyed out the fan speed with the fan on Auto.** Auto fan was
   published with no set speed (null), as the Matter spec asks, and Apple Home
   then disables its fan control, leaving no way to pick a speed. Auto fan is now
@@ -13,8 +70,8 @@ All notable changes to this project are documented here. This project follows
   stays usable. Moving it to 0% selects auto fan again. Found in a live test.
 - **A burst of fan writes from Apple Home could run the unit at full speed.**
   Apple Home sends one fan change as several writes. Turning the fan to Auto
-  arrives as High, then 100%, then Auto, and each was sent to the unit. Fan
-  writes now wait 0.8 s to settle, and only the last one is sent.
+  arrives as High, then 100%, then Auto, and each was sent to the unit. Only
+  the last one is now sent.
 
 ## [1.6.0] - 2026-12-16
 

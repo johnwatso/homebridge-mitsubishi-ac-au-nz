@@ -6,14 +6,14 @@
   <a href="package.json"><img src="https://img.shields.io/badge/node-22%20%7C%2024-339933.svg" alt="Node.js"></a>
   <a href="https://homebridge.io/"><img src="https://img.shields.io/badge/homebridge-%3E%3D2.5-purple.svg" alt="Homebridge"></a>
   <a href="#features"><img src="https://img.shields.io/badge/Matter-Air%20Conditioner-0f7fff.svg" alt="Matter AC"></a>
-  <a href="docs/setup.md#network-notes"><img src="https://img.shields.io/badge/control-MELView%20%2B%20LAN-success.svg" alt="MELView assisted LAN"></a>
+  <a href="docs/setup.md#network-notes"><img src="https://img.shields.io/badge/control-ECHONET%20Lite%20%2B%20MELView-success.svg" alt="Local ECHONET Lite control with MELView fallback"></a>
 </p>
 
 <p align="center">
   <img src="assets/homebridge-mitsubishi-ac-au-nz.png" alt="Homebridge Mitsubishi AC AU/NZ" width="320">
 </p>
 
-Bring your Mitsubishi Electric **Wi-Fi Control** air conditioners and heat pumps into Apple Home — and Google Home, Alexa, and SmartThings. Each unit is published as a **native Matter air conditioner** via Homebridge 2.0's Matter support, with heat, cool, auto, fan speed, optional dry mode, energy reporting, and an optional outdoor-temperature sensor.
+Bring your Mitsubishi Electric **Wi-Fi Control** air conditioners and heat pumps into Apple Home — and Google Home, Alexa, and SmartThings. Each unit is published as a **native Matter air conditioner** via Homebridge 2.0's Matter support, with heat, cool, fan speed, heating/cooling/idle status, optional Auto and dry modes, energy reporting with live power, and an optional outdoor-temperature sensor.
 
 A modernized fork of [`aurc/melview-mitsubishi-au-nz`](https://github.com/aurc/melview-mitsubishi-au-nz), rebuilt for Homebridge 2.0 and **migrated from HAP to native Matter** — see [what changed](docs/modernization.md).
 
@@ -38,9 +38,13 @@ Full breakdown: [what changed vs the original](docs/modernization.md).
 
 ## Features
 - **Native Matter Air Conditioner** — Apple Home renders it as an AC/thermostat tile.
-- **Power** and **mode** (heat / cool / auto), matched to each unit's real capabilities. In auto, Home shows the single Mitsubishi target as equal heating and cooling setpoints, and whether the unit is currently heating or cooling.
+- **Local control** over ECHONET Lite on MAC-568 and MAC-578 adaptors: changes apply at once and the unit is read every 5 seconds, with MELView as the fallback. See [Network notes](docs/setup.md#network-notes).
+- **Power** and **mode** (heat / cool), matched to each unit's real capabilities. **Auto** is off by default, because Apple Home sends a choice of Auto on an air conditioner as Cool; turn it on with `"autoMode": true`. A unit put in auto elsewhere shows whether it is heating or cooling.
+- **Heating, cooling or idle** — Home sees what the unit is doing, including idle while it defrosts or warms up.
+- **No Response when it really is unreachable** — when neither ECHONET Lite nor MELView can reach the unit, Home shows it as not responding instead of its last known state.
 - **Fan speed** via the Matter FanControl cluster: the slider, the Low/Medium/High fan modes (the unit's lowest, middle and highest stage), and Auto fan on units that have it.
 - **Target & room temperature** within each unit's supported range.
+- **Energy** — cumulative use from MELView, plus live power from the unit's own meter with local control. See [energy-reporting.md](docs/energy-reporting.md).
 - **Outdoor temperature** *(optional)* — as a separate Matter temperature-sensor tile.
 - **Dry mode** *(optional)* — maps to Matter `SystemMode.Dry` (best-effort).
 - **Multi-ecosystem** — share the same accessory with Google Home, Alexa, and SmartThings.

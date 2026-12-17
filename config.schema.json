@@ -18,6 +18,12 @@
         "required": true,
         "description": "Password used on your Mitsubishi Wi-Fi Control app"
       },
+      "autoMode": {
+        "title": "Show Auto Mode",
+        "type": "boolean",
+        "default": false,
+        "description": "Offer the unit's Auto mode in Home. Off by default: Apple Home sends a choice of Auto on an air conditioner as Cool. A unit put in Auto elsewhere still shows whether it is heating or cooling."
+      },
       "dry": {
         "title": "Enable Dry Mode (experimental)",
         "type": "boolean",
@@ -38,11 +44,17 @@
         "maximum": 120,
         "description": "How often each unit refreshes its state from MELView. Commands update instantly, so this only catches changes made outside Home (e.g. the wall remote). Higher values are gentler on the MELView API."
       },
+      "echonet": {
+        "title": "Local Control (ECHONET Lite)",
+        "type": "boolean",
+        "default": true,
+        "description": "Control and read MAC-568 and MAC-578 Wi-Fi adaptors directly over your network, so changes apply at once instead of on the unit's next MELView check-in (about 30 s). Switch EchonetLite on for the unit in the Wi-Fi Control app (Edit unit). Homebridge listens on UDP port 3610. MELView stays the fallback, and carries half-degree setpoints."
+      },
       "energy": {
         "title": "Report Energy Usage",
         "type": "boolean",
         "default": true,
-        "description": "On units with MELView Energy Monitoring, report cumulative energy use to Apple Home over Matter (iOS 27+ Energy view). MELView only publishes hourly usage, so the total can lag by up to an hour."
+        "description": "On units with MELView Energy Monitoring, report cumulative energy use to Apple Home over Matter (iOS 27+ Energy view). MELView only publishes hourly usage, so the total can lag by up to an hour. With local control, live power comes from the unit's own meter too: an average, as the meter counts in 0.1 kWh steps, so it updates every few minutes."
       }
     }
   }

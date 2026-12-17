@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {API, Logger, MatterAccessory, PlatformConfig} from 'homebridge';
 
 import {Capabilities, CommandResponse, State, Unit, WorkMode} from '../src/data';
-import {fanTiming, MelviewMatterAccessory} from '../src/matterAccessory';
+import {commandTiming, MelviewMatterAccessory} from '../src/matterAccessory';
 
-// Fan writes wait to settle before sending; most tests check what is sent, not when.
-fanTiming.settleMs = 0;
+// Writes wait to be grouped before sending; most tests check what is sent, not when.
+commandTiming.settleMs = 0;
+commandTiming.maxWaitMs = 0;
+commandTiming.handlersWaitForSend = true;
 import {Command} from '../src/melviewCommand';
 import {MelviewMitsubishiHomebridgePlatform} from '../src/platform';
 import {FanMode, FanModeSequence, SystemMode, ThermostatRunningMode} from '../src/matterMapping';
@@ -49,7 +51,7 @@ function device(): Unit {
 }
 
 function platform(command: (first: Command, ...rest: Command[]) => Promise<CommandResponse>,
-    log: Logger = silentLog): MelviewMitsubishiHomebridgePlatform {
+    log: Logger = silentLog, config: Record<string, unknown> = {}): MelviewMitsubishiHomebridgePlatform {
     // Composable stand-ins that record which features were asked for.
     const server = (name: string) => ({with: (...features: string[]) => ({server: name, features})});
     const matter = {
@@ -65,7 +67,7 @@ function platform(command: (first: Command, ...rest: Command[]) => Promise<Comma
     };
     return {
         log,
-        config: {} as PlatformConfig,
+        config: config as PlatformConfig,
         api: {matter} as unknown as API,
         melviewService: {command},
     } as unknown as MelviewMitsubishiHomebridgePlatform;
@@ -94,10 +96,12 @@ test('Matter commands for one unit are sent to MELView in order', async () => {
     const accessory: MatterAccessory = controller.buildAccessories()[0];
 
     const turnOn = Promise.resolve(accessory.handlers!.onOff!.on!(undefined));
+    // Let the first batch go, so the second change is a batch of its own.
+    await new Promise(resolve => setTimeout(resolve, 10));
     const turnOff = Promise.resolve(accessory.handlers!.onOff!.off!(undefined));
-    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setTimeout(resolve, 10));
 
-    assert.deepEqual(calls, ['PW1']);
+    assert.deepEqual(calls, ['PW1'], 'the second command waits for the first');
     assert.equal(maxActive, 1);
 
     releaseFirst();
@@ -139,7 +143,8 @@ test('polls are skipped while a command is pending', async () => {
     };
     const controller = new MelviewMatterAccessory(p, device());
     const command = controller.buildAccessories()[0].handlers!.onOff!.on!(undefined);
-    await new Promise(resolve => setImmediate(resolve));
+    // Let the batch timer fire, so the command is in flight.
+    await new Promise(resolve => setTimeout(resolve, 10));
     (controller as unknown as {pollOnce(): void}).pollOnce();
     finishCommand();
     await command;
@@ -159,7 +164,44 @@ test('heating setpoints use heating capabilities even when a mode change is queu
         thermostat.systemModeChange!({systemMode: SystemMode.Heat}),
         thermostat.occupiedHeatingSetpointChange!({occupiedHeatingSetpoint: 1200}),
     ]);
-    assert.deepEqual(calls, ['PW1,MD1', 'TS12']);
+    // One command, and the setpoint was still clamped to the heating range it lands in.
+    assert.deepEqual(calls, ['PW1,MD1,TS12']);
+});
+
+test('turning the unit on in Heat at a temperature is one command', async () => {
+    // What Apple Home sends for one tap: on, the mode, then the setpoint.
+    const saved = {...commandTiming};
+    commandTiming.settleMs = 50;
+    commandTiming.maxWaitMs = 500;
+    try {
+        const unit = device();
+        unit.state!.power = 0;
+        const {calls, controller} = recordingPlatform(unit);
+        const handlers = controller.buildAccessories()[0].handlers!;
+        const on = handlers.onOff!.on!(undefined);
+        const mode = handlers.thermostat!.systemModeChange!({systemMode: SystemMode.Heat});
+        await new Promise(resolve => setTimeout(resolve, 20));
+        const setpoint = handlers.thermostat!.occupiedHeatingSetpointChange!({occupiedHeatingSetpoint: 2200});
+        await Promise.all([on, mode, setpoint]);
+        assert.deepEqual(calls, ['PW1,MD1,TS22']);
+    } finally {
+        Object.assign(commandTiming, saved);
+    }
+});
+
+test('a rejected batch leaves the state as it was and fails every write in it', async () => {
+    const unit = device();
+    unit.state!.power = 0;
+    const controller = new MelviewMatterAccessory(platform(async () => {
+        throw new Error('MELView is down');
+    }), unit);
+    const handlers = controller.buildAccessories()[0].handlers!;
+    const results = await Promise.allSettled([
+        Promise.resolve(handlers.onOff!.on!(undefined)),
+        Promise.resolve(handlers.thermostat!.systemModeChange!({systemMode: SystemMode.Heat})),
+    ]);
+    assert.deepEqual(results.map(r => r.status), ['rejected', 'rejected']);
+    assert.equal(unit.state!.power, 0);
 });
 
 test('setpoints respect the unit temperature step', async () => {
@@ -212,7 +254,7 @@ test('a heating setpoint written while the unit is cooling respects the cooling 
     assert.deepEqual(calls, ['TS18']);
 });
 
-test('startup names where the LAN fast path will aim', () => {
+test('startup names where local control will aim', () => {
     const infos: string[] = [];
     const log = {...silentLog, info: (...args: unknown[]) => infos.push(args.join(' '))} as unknown as Logger;
     const noCommand = async () => ({} as CommandResponse);
@@ -308,14 +350,32 @@ test('named fan modes reach the unit instead of being ignored', async () => {
     assert.deepEqual(calls, ['FS1', 'FS3', 'FS6', 'FS0']);
 });
 
-test('a unit that can run in auto gets an AutoMode thermostat and Auto fan', () => {
+test('Auto is hidden unless asked for, and a unit in auto shows the way it is working', () => {
+    // Apple Home sends a choice of Auto on an air conditioner as Cool.
+    const unit = device();
+    unit.state!.power = 1;
+    unit.state!.setmode = WorkMode.AUTO;
+    unit.state!.automode = 3;
+    unit.state!.setfan = 0;
+    const accessory = new MelviewMatterAccessory(platform(async () => ({} as CommandResponse)), unit)
+        .buildAccessories()[0];
+    const thermostat = accessory.clusters.thermostat as Record<string, unknown>;
+    assert.equal(thermostat.systemMode, SystemMode.Cool);
+    assert.ok(!('minSetpointDeadBand' in thermostat));
+    assert.ok(!('thermostatRunningMode' in thermostat));
+    assert.deepEqual(thermostat.thermostatRunningState, {heat: false, cool: true, fan: true});
+    // Auto fan stays: Home shows it properly.
+    assert.deepEqual(accessory.deviceType, {stock: false, parts: [{server: 'fanControl', features: ['Auto']}]});
+});
+
+test('a unit that can run in auto gets an AutoMode thermostat and Auto fan when Auto is shown', () => {
     const unit = device();
     unit.state!.power = 1;
     unit.state!.setmode = WorkMode.AUTO;
     unit.state!.automode = 2;
     unit.state!.setfan = 0;
-    const accessory = new MelviewMatterAccessory(platform(async () => ({} as CommandResponse)), unit)
-        .buildAccessories()[0];
+    const accessory = new MelviewMatterAccessory(platform(async () => ({} as CommandResponse), silentLog,
+        {autoMode: true}), unit).buildAccessories()[0];
     const thermostat = accessory.clusters.thermostat as Record<string, unknown>;
     const fan = accessory.clusters.fanControl as Record<string, unknown>;
     // The deadband is what asks Homebridge 2.5+ for the AutoMode feature.
@@ -451,8 +511,9 @@ test('a setpoint the unit already has is not sent again', async () => {
 test('a burst of fan writes from Apple Home sends only the last', async () => {
     // Apple Home turns a fan to Auto as High, then 100%, then Auto. Each sent on
     // its own would run the unit at its top speed on the way to auto.
-    const saved = fanTiming.settleMs;
-    fanTiming.settleMs = 50;
+    const saved = {...commandTiming};
+    commandTiming.settleMs = 50;
+    commandTiming.maxWaitMs = 500;
     try {
         const unit = device();
         unit.state!.setfan = 3;
@@ -469,7 +530,7 @@ test('a burst of fan writes from Apple Home sends only the last', async () => {
         await fan.percentSettingChange!({percentSetting: 60});
         assert.deepEqual(calls, ['FS0', 'FS3']);
     } finally {
-        fanTiming.settleMs = saved;
+        Object.assign(commandTiming, saved);
     }
 });
 
@@ -479,4 +540,60 @@ test('dragging the fan speed to 0% selects auto fan', async () => {
     const {calls, controller} = recordingPlatform(unit);
     await controller.buildAccessories()[0].handlers!.fanControl!.percentSettingChange!({percentSetting: 0});
     assert.deepEqual(calls, ['FS0']);
+});
+
+test('handlers answer Home at once, so a burst on one attribute still groups', async () => {
+    // Matter runs reactions to one attribute one at a time. A handler that held
+    // Matter until its command was sent would keep Apple's High-then-Auto apart.
+    const saved = {...commandTiming};
+    Object.assign(commandTiming, {settleMs: 50, maxWaitMs: 500, handlersWaitForSend: false});
+    try {
+        const unit = device();
+        unit.state!.setfan = 3;
+        const {calls, controller} = recordingPlatform(unit);
+        const fan = controller.buildAccessories()[0].handlers!.fanControl!;
+        assert.equal(fan.fanModeChange!({fanMode: FanMode.High}), undefined, 'answered without waiting');
+        await fan.percentSettingChange!({percentSetting: 100});
+        await fan.fanModeChange!({fanMode: FanMode.Auto});
+        assert.deepEqual(calls, [], 'nothing sent while the burst is still arriving');
+        await new Promise(resolve => setTimeout(resolve, 150));
+        assert.deepEqual(calls, ['FS0']);
+    } finally {
+        Object.assign(commandTiming, saved);
+    }
+});
+
+test('a failed command puts the real state back in Home when handlers do not wait', async () => {
+    const saved = {...commandTiming};
+    Object.assign(commandTiming, {settleMs: 0, maxWaitMs: 0, handlersWaitForSend: false});
+    try {
+        const unit = device();
+        unit.state!.power = 0;
+        const p = platform(async () => {
+            throw new Error('MELView is down');
+        });
+        const pushes: unknown[] = [];
+        const updateAccessoryState = p.api.matter!.updateAccessoryState;
+        p.api.matter!.updateAccessoryState = async (uuid, cluster, attributes) => {
+            if (cluster === 'onOff') {
+                pushes.push(attributes);
+            }
+            return updateAccessoryState.call(p.api.matter, uuid, cluster, attributes);
+        };
+        const controller = new MelviewMatterAccessory(p, unit);
+        controller.buildAccessories()[0].handlers!.onOff!.on!(undefined);
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.deepEqual(pushes.at(-1), {onOff: false}, 'Home is told the unit is still off');
+    } finally {
+        Object.assign(commandTiming, saved);
+    }
+});
+
+test('auto fan shown at 20% coming back is not taken as a request for low', async () => {
+    const unit = device();
+    unit.state!.power = 1;
+    unit.state!.setfan = 0;
+    const {calls, controller} = recordingPlatform(unit);
+    await controller.buildAccessories()[0].handlers!.fanControl!.percentSettingChange!({percentSetting: 20});
+    assert.deepEqual(calls, []);
 });

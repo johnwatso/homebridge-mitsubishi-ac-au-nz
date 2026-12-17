@@ -61,9 +61,21 @@ Resolution is about 100 Wh, and Mitsubishi labels the figures as estimates.
     the Matter fixes.
   - The value is `null` until the first report arrives, and is only pushed when
     it changes (energy events aren't throttled).
-- **No Electrical Power Measurement.** MELView has no instantaneous power
-  reading. Deriving "live" watts from hourly totals would publish a fabricated
-  value, which goes against the Apple-native goal.
+- **Live power, from the unit's own meter.** Neither MELView nor ECHONET Lite
+  reports power draw. A unit under local control does report its energy meter
+  (ECHONET Lite EPC 0x85, read every 5 seconds), which a mac578 counts in
+  100 Wh steps. The plugin publishes the average of one step over the time it
+  took, as ElectricalPowerMeasurement `activePower`:
+  - 0 W while the unit is off.
+  - Unknown (`null`) from switching on until the meter has stepped twice,
+    since the first step only marks where a step ended, and while the unit
+    cannot be read.
+  - Between steps the figure can only fall: with no step yet, less than a
+    step's energy has been used since the last one, so the draw has been at
+    most that over the time since.
+  - At 1 kW a step comes every 6 minutes, so the reading moves every few
+    minutes. It is measured, not estimated from MELView's hourly totals.
+  - Cumulative energy still comes from MELView's hourly report.
 
 ## What Apple Home shows (caveats)
 
@@ -71,7 +83,8 @@ Resolution is about 100 Wh, and Mitsubishi labels the figures as estimates.
   whole-home total in the iOS 27 Energy view but aren't listed per device.
   Live tile wattage is only shown for outlets. (Both observed by
   homebridge-shelly-matter; not yet confirmed for an air conditioner.)
-- **Lag.** Usage lands up to an hour or more late, in ~100 Wh steps.
+- **Lag.** Usage lands up to an hour or more late, in ~100 Wh steps. Live
+  power trails the unit by a few minutes, for the same 100 Wh steps.
 - **Supported units.** Energy Monitoring is only available on some models; see
   Mitsubishi's list.
 

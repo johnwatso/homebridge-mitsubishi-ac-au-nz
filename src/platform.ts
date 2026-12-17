@@ -12,6 +12,7 @@ import {
 import {PLATFORM_NAME, PLUGIN_NAME} from './settings';
 import {MelviewMatterAccessory} from './matterAccessory';
 import {MelviewService} from './melviewService';
+import {EchonetClient} from './echonet';
 
 const DISCOVERY_RETRY_MIN_MS = 30 * 1000;
 const DISCOVERY_RETRY_MAX_MS = 10 * 60 * 1000;
@@ -32,6 +33,8 @@ export class MelviewMitsubishiHomebridgePlatform implements DynamicPlatformPlugi
     public readonly Service: typeof Service;
     public readonly Characteristic: typeof Characteristic;
     public melviewService?: MelviewService;
+    /** Local control over ECHONET Lite, when it is on and the port could be opened. */
+    public echonet?: EchonetClient;
     // Matter accessories restored from cache (used to decide register vs update vs remove).
     private cachedMatterAccessories: MatterAccessory[] = [];
     // HAP accessories left over from the pre-Matter version; removed on launch.
@@ -62,7 +65,7 @@ export class MelviewMitsubishiHomebridgePlatform implements DynamicPlatformPlugi
 
       this.api.on('didFinishLaunching', () => {
         log.debug('Executed didFinishLaunching callback');
-        this.discoverDevices().finally();
+        this.startEchonet().finally(() => this.discoverDevices().finally());
       });
 
       this.api.on('shutdown', () => {
@@ -71,6 +74,7 @@ export class MelviewMitsubishiHomebridgePlatform implements DynamicPlatformPlugi
           clearInterval(interval);
         }
         this.pollingIntervals.clear();
+        this.echonet?.close();
       });
     }
 
@@ -94,6 +98,27 @@ export class MelviewMitsubishiHomebridgePlatform implements DynamicPlatformPlugi
         return;
       }
       this.pollingIntervals.add(interval);
+    }
+
+    /**
+     * Listen for ECHONET Lite answers. Units answer on port 3610 whatever port
+     * asked, so only one listener can serve them; when the port is taken, the
+     * plugin carries on through MELView alone.
+     */
+    async startEchonet(): Promise<void> {
+      if (this.config.echonet === false) {
+        this.log.info('Local control over ECHONET Lite is turned off in the config; using MELView only.');
+        return;
+      }
+      const client = new EchonetClient();
+      try {
+        await client.start();
+        this.echonet = client;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        this.log.warn('Cannot listen on UDP port 3610 for ECHONET Lite' + (code ? ` (${code})` : '') +
+          ' - another app may be using it. Local control is off; commands go through MELView.');
+      }
     }
 
     async discoverDevices(): Promise<void> {

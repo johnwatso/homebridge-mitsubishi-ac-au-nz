@@ -17,6 +17,16 @@ import {
 } from './energy';
 import {fanCodeForLevel, hasAutoFan} from './fanMapping';
 import {
+    LocalReading,
+    parseCommand,
+    READ_EPCS,
+    readingFromProperties,
+    stateFieldFor,
+    toEchonetProperty,
+} from './echonetMapping';
+import {Property} from './echonet';
+import {PowerEstimator} from './power';
+import {
     AUTO_SETPOINT_DEADBAND,
     autoModeLimits,
     clampToRange,
@@ -29,6 +39,8 @@ import {
     FanModeSequence,
     fromCentiDegrees,
     ModeSupport,
+    RunningState,
+    runningStateFor,
     modeSupportFor,
     occupiedSetpoints,
     percentToFanCode,
@@ -47,12 +59,95 @@ const DEFAULT_COOL_RANGE: Range = {min: 16, max: 31};
 const DEFAULT_HEAT_RANGE: Range = {min: 10, max: 31};
 
 /**
- * How long fan writes must go quiet before the last one is sent. Apple Home
- * sends a burst for one change: turning a fan to Auto arrives as High, 100%,
- * then Auto. Sending each would run the unit at its top speed on the way.
- * Mutable so tests can set it to 0.
+ * How Home's writes are grouped into MELView commands. Apple Home sends one
+ * change as several writes: turning the unit on in Heat arrives as on, then
+ * Heat, then a setpoint, and turning a fan to Auto as High, 100%, then Auto.
+ * Writes are collected until they have been quiet for settleMs (but no longer
+ * than maxWaitMs after the first), then sent as one command holding the last
+ * value of each kind, so the unit gets one change, never the steps on the way.
+ *
+ * Handlers answer Home once a write is queued, not once MELView accepts it,
+ * as the original plugin did. Matter runs the reactions to one attribute one
+ * at a time, so a handler that waited would hold back the rest of a burst
+ * (High then Auto both write fanMode) until its own batch had gone, and the
+ * burst could never be grouped. A batch MELView rejects is logged and Home is
+ * given the unit's real state back. handlersWaitForSend makes handlers wait,
+ * for tests that check what was sent once a handler returns.
+ *
+ * Mutable so tests can shorten it.
  */
-export const fanTiming = {settleMs: 800};
+export const commandTiming = {settleMs: 800, maxWaitMs: 2000, handlersWaitForSend: false};
+
+/** The kind of a MELView command ('PW', 'MD', 'TS', 'FS', ...), for merging. */
+function commandKind(command: Command): string {
+    return /^[A-Z]+/.exec(command.execute())?.[0] ?? command.execute();
+}
+
+/**
+ * One command per kind, holding the last value asked for, in the order the
+ * kinds were first asked for: PW1, PW1, MD1, TS22 becomes PW1, MD1, TS22.
+ */
+export function mergeCommands(commands: Command[]): Command[] {
+    const byKind = new Map<string, Command>();
+    for (const command of commands) {
+        // Replacing a key keeps its place, so the first request sets the order.
+        byKind.set(commandKind(command), command);
+    }
+    return [...byKind.values()];
+}
+
+/**
+ * How local control over ECHONET Lite paces itself. The unit is read every
+ * pollMs; after three missed answers it is left to MELView and asked again
+ * every retryMs (every probeRetryMs while it has never answered, since then it
+ * is usually not set up for it). A value just sent is held for holdMs when it
+ * went locally, cloudHoldMs when it went through MELView (the unit only gets
+ * those on its next check-in), unless the unit reports it sooner.
+ *
+ * Mutable so tests can shorten it.
+ */
+export const localTiming = {
+    pollMs: 5000,
+    retryMs: 60 * 1000,
+    probeRetryMs: 5 * 60 * 1000,
+    failuresBeforeDown: 3,
+    holdMs: 20 * 1000,
+    cloudHoldMs: 2 * 60 * 1000,
+    /** MELView keeps half degrees; trust its setpoint again this long after a local one. */
+    melviewSetpointStaleMs: 10 * 60 * 1000,
+    /**
+     * How often MELView is asked while the unit answers locally. It then only
+     * adds what ECHONET does not read (a half degree, which way Auto is
+     * running, faults), none of which needs pollInterval's pace.
+     */
+    melviewPollWhileLocalMs: 60 * 1000,
+};
+
+/** Homebridge's thermostat state, with the optional relay state it does not type. */
+type ThermostatStateWithRunning = ThermostatState & {thermostatRunningState?: RunningState};
+
+/**
+ * MELView polls that may fail in a row before a unit no longer reached locally
+ * is shown in Home as not responding.
+ */
+const MELVIEW_FAILURES_BEFORE_UNREACHABLE = 3;
+
+/** Adaptors that speak ECHONET Lite, as the Wi-Fi Control app offers it. */
+const ECHONET_ADAPTORS = ['mac568', 'mac578'];
+
+type HeldField = 'power' | 'setmode' | 'setfan' | 'settemp';
+const HELD_FIELDS: HeldField[] = ['power', 'setmode', 'setfan', 'settemp'];
+
+function sameValue(field: HeldField, a: number, b: number): boolean {
+    // ECHONET reads whole degrees, so a half-degree setpoint reads as either neighbour.
+    return field === 'settemp' ? Math.abs(a - b) <= 0.5 : a === b;
+}
+
+interface PendingWrite {
+    build: () => Command[] | undefined;
+    resolve: () => void;
+    reject: (error: unknown) => void;
+}
 
 /** Prefer the user's MELView name over the Wi-Fi module's default MAC label. */
 function accessoryName(device: Unit): string {
@@ -96,9 +191,30 @@ export class MelviewMatterAccessory {
     private commandQueue: Promise<void> = Promise.resolve();
     private pendingCommands = 0;
     private commandRevision = 0;
-    /** Bumped by each fan write, so a write a later one replaced is never sent. */
-    private fanRevision = 0;
-    private lastFanWriteAt = 0;
+    /** Writes waiting to be grouped into the next command. */
+    private pendingWrites: PendingWrite[] = [];
+    private batchTimer?: NodeJS.Timeout;
+    private firstWriteAt = 0;
+    private lastWriteAt = 0;
+
+    /** The unit's address for ECHONET Lite, when its adaptor speaks it and the listener is up. */
+    private readonly localAddress?: string;
+    /** unknown: not asked yet or never answered; ok: answering; down: stopped answering. */
+    private localState: 'unknown' | 'ok' | 'down' = 'unknown';
+    private localFailures = 0;
+    private localRetryAt = 0;
+    private localPollInFlight = false;
+    /** Values just sent that the unit's own reading may not show yet. */
+    private readonly holds = new Map<HeldField, {value: number; until: number}>();
+    private lastLocalSetpointAt = 0;
+    private lastMelviewPollAt = 0;
+    private melviewFailures = 0;
+    /** What Home was last told about reachability, or undefined before the first word. */
+    private reachable?: boolean;
+    /** Live power from the unit's meter: only for a unit read over ECHONET Lite with energy on. */
+    private readonly livePower: boolean;
+    private readonly power = new PowerEstimator();
+    private lastActivePowerMw: number | null = null;
 
     private static readonly DEFAULT_POLL_SECONDS = 10;
     private static readonly MIN_POLL_SECONDS = 5;
@@ -117,7 +233,9 @@ export class MelviewMatterAccessory {
         // Auto features are left out entirely: declaring their attributes on the
         // stock type would make Matter refuse the accessory.
         const composable = this.matter.deviceRequirements?.RoomAirConditioner !== undefined;
-        this.autoMode = composable && exposesAutoMode(this.modeSupport);
+        // Apple Home sends a choice of Auto on an air conditioner as Cool, so
+        // Auto is only shown when asked for.
+        this.autoMode = composable && exposesAutoMode(this.modeSupport) && platform.config.autoMode === true;
         this.autoFan = composable && hasAutoFan(device.capabilities);
         if (this.exposesOutdoor()) {
             this.outdoorUuid = this.matter.uuid.generate(device.unitid + '-outdoor');
@@ -134,14 +252,20 @@ export class MelviewMatterAccessory {
                 this.platform.log.info('ENERGY Capability:', device.room, '[REPORTING TO HOME]');
             }
         }
-        // Say up front where the LAN fast path will aim, and with what. When a
-        // unit turns out to refuse local commands, this is the address to
-        // probe and the adaptor family to look up - without needing debug logs.
+        // Say up front where local control will aim, and with what. When a unit
+        // does not answer, this is the address to check and the adaptor family
+        // to look up - without needing debug logs.
         const localip = device.capabilities?.localip;
-        this.platform.log.info('LAN fast path:', device.room,
-            localip
-                ? `[ ${device.capabilities?.adaptortype ?? 'unknown adaptor'} at ${localip} ]`
-                : '[ no local address reported - MELView delivery only ]');
+        const adaptor = device.capabilities?.adaptortype ?? 'unknown adaptor';
+        if (localip && platform.echonet && ECHONET_ADAPTORS.includes(adaptor)) {
+            this.localAddress = localip;
+        }
+        this.livePower = this.localAddress !== undefined && platform.config.energy !== false;
+        this.platform.log.info('Local control:', device.room,
+            !localip ? '[ no local address reported - MELView only ]' :
+                this.localAddress ? `[ ECHONET Lite to ${adaptor} at ${localip} ]` :
+                    `[ ${adaptor} at ${localip} - ${platform.echonet ? 'no ECHONET Lite on this adaptor' :
+                        'ECHONET Lite is off'}, MELView only ]`);
     }
 
     private get matter() {
@@ -190,30 +314,33 @@ export class MelviewMatterAccessory {
                 // ElectricalEnergyMeasurement cluster (Imported + Cumulative features).
                 ...(this.energyStore ?
                     {electricalEnergyMeasurement: {cumulativeEnergyImported: this.energyMeasurement()}} : {}),
+                // Declaring activePower is what makes Homebridge add the
+                // ElectricalPowerMeasurement cluster, for Home's live power.
+                ...(this.livePower ? {electricalPowerMeasurement: {activePower: this.lastActivePowerMw}} : {}),
             },
             handlers: {
                 onOff: {
                     on: () => this.isEcho('onOff', true) ? undefined :
-                        this.command(new CommandPower(1, this.device, this.platform)),
+                        this.respond(this.command(new CommandPower(1, this.device, this.platform))),
                     off: () => this.isEcho('onOff', false) ? undefined :
-                        this.command(new CommandPower(0, this.device, this.platform)),
+                        this.respond(this.command(new CommandPower(0, this.device, this.platform))),
                 },
                 thermostat: {
                     systemModeChange: (a: {systemMode: number}) =>
-                        this.isEcho('systemMode', a.systemMode) ? undefined : this.applySystemMode(a.systemMode),
+                        this.isEcho('systemMode', a.systemMode) ? undefined : this.respond(this.applySystemMode(a.systemMode)),
                     occupiedCoolingSetpointChange: (a: {occupiedCoolingSetpoint: number}) =>
                         this.isEcho('occupiedCoolingSetpoint', a.occupiedCoolingSetpoint) ? undefined :
-                            this.applySetpoint(a.occupiedCoolingSetpoint, WorkMode.COOL),
+                            this.respond(this.applySetpoint(a.occupiedCoolingSetpoint, WorkMode.COOL)),
                     occupiedHeatingSetpointChange: (a: {occupiedHeatingSetpoint: number}) =>
                         this.isEcho('occupiedHeatingSetpoint', a.occupiedHeatingSetpoint) ? undefined :
-                            this.applySetpoint(a.occupiedHeatingSetpoint, WorkMode.HEAT),
+                            this.respond(this.applySetpoint(a.occupiedHeatingSetpoint, WorkMode.HEAT)),
                 },
                 fanControl: {
                     percentSettingChange: (a: {percentSetting: number | null}) =>
                         this.isEcho('percentSetting', a.percentSetting) ? undefined :
-                            this.applyFanPercentWrite(a.percentSetting),
+                            this.respond(this.applyFanPercentWrite(a.percentSetting)),
                     fanModeChange: (a: {fanMode: number}) =>
-                        this.isEcho('fanMode', a.fanMode) ? undefined : this.applyFanMode(a.fanMode),
+                        this.isEcho('fanMode', a.fanMode) ? undefined : this.respond(this.applyFanMode(a.fanMode)),
                 },
             },
         };
@@ -301,15 +428,26 @@ export class MelviewMatterAccessory {
 
     // ---- Home -> device handlers --------------------------------------------
 
+    /** What a Matter handler returns for queued work: see commandTiming. */
+    private respond(task: Promise<void>): Promise<void> | undefined {
+        if (commandTiming.handlersWaitForSend) {
+            return task;
+        }
+        // The batch logs a rejection and gives Home the real state back.
+        task.catch(() => undefined);
+        return undefined;
+    }
+
     private command(...commands: [Command, ...Command[]]): Promise<void> {
         return this.queueCommands(() => commands);
     }
 
     /**
-     * Queues work that builds its commands only once the commands ahead of it
-     * have been sent, so it can read the state they left behind.
+     * Queues a write. Its commands are built only when its batch runs, after
+     * the writes ahead of it in the batch have been applied, so each one reads
+     * the state the others leave behind (a setpoint sees the mode it lands in).
      */
-    private queueCommands(build: () => Command[] | undefined | Promise<Command[] | undefined>): Promise<void> {
+    private queueCommands(build: () => Command[] | undefined): Promise<void> {
         // A real request makes every outstanding echo expectation stale: the
         // state it was recorded from is about to change. Without this, a quick
         // on-then-off would see the second change swallowed as an echo of the
@@ -317,37 +455,164 @@ export class MelviewMatterAccessory {
         this.lastPushed = {};
         this.pendingCommands++;
         this.commandRevision++;
-        const task = this.commandQueue.then(async () => {
-            const commands = await build();
-            if (commands) {
-                await this.executeCommand(commands);
-            }
-        })
-            .finally(() => {
-                this.pendingCommands--;
-            });
-        // Keep the queue usable after a rejected command while still returning
-        // the rejection to the Matter handler that initiated it.
-        this.commandQueue = task.catch(() => undefined);
+        const now = Date.now();
+        if (this.pendingWrites.length === 0) {
+            this.firstWriteAt = now;
+        }
+        this.lastWriteAt = now;
+        const task = new Promise<void>((resolve, reject) => {
+            this.pendingWrites.push({build, resolve, reject});
+        }).finally(() => {
+            this.pendingCommands--;
+        });
+        this.scheduleBatch();
         return task;
     }
 
+    private scheduleBatch(): void {
+        if (this.batchTimer) {
+            return;
+        }
+        const due = Math.min(this.lastWriteAt + commandTiming.settleMs, this.firstWriteAt + commandTiming.maxWaitMs);
+        this.batchTimer = setTimeout(() => {
+            this.batchTimer = undefined;
+            const stillDue = Math.min(this.lastWriteAt + commandTiming.settleMs,
+                this.firstWriteAt + commandTiming.maxWaitMs);
+            if (Date.now() < stillDue) {
+                // More writes arrived while waiting.
+                this.scheduleBatch();
+                return;
+            }
+            const writes = this.pendingWrites;
+            this.pendingWrites = [];
+            this.commandQueue = this.commandQueue.then(() => this.runBatch(writes));
+        }, Math.max(0, due - Date.now()));
+    }
+
+    /**
+     * Builds every write's commands against the state the writes before it
+     * leave, merges them into one command, and sends it. The state is put back
+     * before sending: it only changes once MELView accepts the command.
+     */
+    private async runBatch(writes: PendingWrite[]): Promise<void> {
+        const saved = this.device.state ? structuredClone(this.device.state) : undefined;
+        try {
+            const commands: Command[] = [];
+            try {
+                for (const write of writes) {
+                    const built = write.build() ?? [];
+                    built.forEach(command => command.apply());
+                    commands.push(...built);
+                }
+            } finally {
+                if (saved) {
+                    this.device.state = saved;
+                }
+            }
+            await this.executeCommand(mergeCommands(commands));
+            writes.forEach(write => write.resolve());
+        } catch (error) {
+            this.platform.log.warn('Could not change', this.device.room, '-', String(error instanceof Error ? error.message : error),
+                '- Home is shown the unit\'s real state again.');
+            await this.pushAcState();
+            writes.forEach(write => write.reject(error));
+        }
+    }
+
+    /**
+     * Sends a batch: over ECHONET Lite when the unit answers it, so it applies
+     * at once, and through MELView for whatever ECHONET cannot say (a half
+     * degree) or the unit refused locally, or for everything when the unit
+     * cannot be reached locally.
+     */
     private async executeCommand(commands: Command[]): Promise<void> {
-        const [first, ...rest] = commands;
-        if (!first) {
+        if (commands.length === 0) {
             // Nothing to send; still give Home the real state.
             await this.pushAcState();
             return;
         }
-        const response = await this.platform.melviewService?.command(first, ...rest);
-        if (response && this.device.state) {
-            // The request succeeded. Apply the requested values first so an
-            // abbreviated response still updates immediately, then let every
-            // authoritative field MELView returned win.
-            commands.forEach(command => command.apply());
-            applyCommandResponse(this.device.state, response);
+        const {sentLocally, remaining} = await this.sendLocally(commands);
+        const [first, ...rest] = remaining;
+        if (first) {
+            const service = this.platform.melviewService;
+            // While the unit answers locally, MELView's own LAN shortcut has
+            // nothing to add.
+            const response = this.localState === 'ok' ? await service?.commandViaCloud(first, ...rest) :
+                await service?.command(first, ...rest);
+            if (response && this.device.state) {
+                // The request succeeded. Apply the requested values first so an
+                // abbreviated response still updates immediately, then let every
+                // authoritative field MELView returned win - except those just
+                // set locally, which MELView has not heard of yet.
+                remaining.forEach(command => command.apply());
+                applyCommandResponse(this.device.state, response);
+                sentLocally.forEach(command => command.apply());
+                remaining.forEach(command => this.hold(command, localTiming.cloudHoldMs));
+            }
         }
         await this.pushAcState();
+    }
+
+    /**
+     * Sends what it can over ECHONET Lite.
+     * @returns the commands the unit took locally, and those left for MELView.
+     */
+    private async sendLocally(commands: Command[]): Promise<{sentLocally: Command[]; remaining: Command[]}> {
+        const client = this.platform.echonet;
+        const address = this.localAddress;
+        if (!client || !address || this.localState !== 'ok') {
+            return {sentLocally: [], remaining: commands};
+        }
+        const local: {command: Command; property: Property}[] = [];
+        const remaining: Command[] = [];
+        for (const command of commands) {
+            const property = toEchonetProperty(command);
+            if (property) {
+                local.push({command, property});
+            } else {
+                remaining.push(command);
+            }
+        }
+        if (local.length === 0) {
+            return {sentLocally: [], remaining};
+        }
+        let refused: number[];
+        try {
+            refused = await client.set(address, local.map(entry => entry.property));
+        } catch (e) {
+            this.localFailed(e);
+            this.platform.log.warn('Could not reach', this.device.room, 'over ECHONET Lite -',
+                e instanceof Error ? e.message : String(e), '- sending through MELView instead, which is slower.');
+            return {sentLocally: [], remaining: commands};
+        }
+        this.localSucceeded();
+        const taken = local.filter(entry => !refused.includes(entry.property.epc)).map(entry => entry.command);
+        const declined = local.filter(entry => refused.includes(entry.property.epc)).map(entry => entry.command);
+        for (const command of taken) {
+            command.apply();
+            this.hold(command, localTiming.holdMs);
+            if (parseCommand(command)?.[0] === 'TS') {
+                this.lastLocalSetpointAt = Date.now();
+            }
+        }
+        if (taken.length > 0) {
+            this.platform.log.info('Applied', taken.map(command => command.execute()).join(','),
+                'to', this.device.room, 'directly over ECHONET Lite.');
+        }
+        if (declined.length > 0) {
+            this.platform.log.info(this.device.room, 'refused', declined.map(command => command.execute()).join(','),
+                'over ECHONET Lite - sending through MELView instead.');
+        }
+        return {sentLocally: taken, remaining: [...remaining, ...declined]};
+    }
+
+    /** Keep a value just sent until the unit reports it, or for `ms`. */
+    private hold(command: Command, ms: number): void {
+        const parsed = parseCommand(command);
+        const field = parsed ? stateFieldFor(parsed[0]) : undefined;
+        if (parsed && field) {
+            this.holds.set(field, {value: parsed[1], until: Date.now() + ms});
+        }
     }
 
     private applySystemMode(systemMode: number): Promise<void> {
@@ -408,27 +673,8 @@ export class MelviewMatterAccessory {
     }
 
     private applyFanPercent(percent: number): Promise<void> {
-        return this.sendFanCode(percentToFanCode(percent, this.device.capabilities));
-    }
-
-    /**
-     * Sends a fan code once fan writes have gone quiet, and only if no later
-     * fan write replaced it. A replaced write sends nothing and pushes nothing:
-     * the write that replaced it is already queued and gives Home the result.
-     */
-    private sendFanCode(code: number): Promise<void> {
-        const revision = ++this.fanRevision;
-        this.lastFanWriteAt = Date.now();
-        return this.queueCommands(async () => {
-            while (revision === this.fanRevision) {
-                const wait = this.lastFanWriteAt + fanTiming.settleMs - Date.now();
-                if (wait <= 0) {
-                    return [new CommandFanCode(code, this.device, this.platform)];
-                }
-                await new Promise(resolve => setTimeout(resolve, wait));
-            }
-            return undefined;
-        });
+        return this.command(new CommandFanCode(percentToFanCode(percent, this.device.capabilities),
+            this.device, this.platform));
     }
 
     /**
@@ -439,6 +685,13 @@ export class MelviewMatterAccessory {
      */
     private applyFanPercentWrite(percent: number | null): Promise<void> {
         if (percent === null) {
+            return this.pushAcState();
+        }
+        // Auto fan is shown at the lowest stage's percentage. That value coming
+        // back while the unit is in auto fan is this plugin's own state, not a
+        // request for low, whatever the echo guard saw; a real move of the
+        // slider is to some other value.
+        if (this.autoFan && this.state.setfan === 0 && percent === this.fanState().percentSetting) {
             return this.pushAcState();
         }
         return this.applyFanPercent(percent);
@@ -462,7 +715,7 @@ export class MelviewMatterAccessory {
         }
         const code = fanModeToFanCode(fanMode, this.device.capabilities);
         if (code !== undefined) {
-            return this.sendFanCode(code);
+            return this.command(new CommandFanCode(code, this.device, this.platform));
         }
         if (fanMode === FanMode.Off || fanMode === FanMode.Auto || fanMode === FanMode.Smart) {
             return this.applyFanPercent(0);
@@ -502,6 +755,51 @@ export class MelviewMatterAccessory {
         }
     }
 
+    /** Give Home the unit's power, when it changed. */
+    private async pushActivePower(watts: number | null): Promise<void> {
+        const milliwatts = watts === null ? null : watts * 1000;
+        if (!this.livePower || milliwatts === this.lastActivePowerMw) {
+            return;
+        }
+        this.lastActivePowerMw = milliwatts;
+        try {
+            await this.matter.updateAccessoryState(this.acUuid, 'electricalPowerMeasurement', {activePower: milliwatts});
+        } catch (e) {
+            this.platform.log.debug('Failed to push power for', this.device.room, String(e));
+        }
+    }
+
+    /**
+     * Tell Home whether the unit can be reached at all, which it shows as No
+     * Response when not. It can while it answers locally, or while MELView
+     * answers and does not say the unit has stopped talking to it (`COMM`,
+     * which the Wi-Fi Control app shows as "This unit is not communicating").
+     */
+    private async updateReachable(): Promise<void> {
+        const notCommunicating = (this.device.state?.fault ?? '').trim().toUpperCase() === 'COMM';
+        const reachable = this.localState === 'ok' ||
+            (this.melviewFailures < MELVIEW_FAILURES_BEFORE_UNREACHABLE && !notCommunicating);
+        if (reachable === this.reachable) {
+            return;
+        }
+        if (this.reachable !== undefined || !reachable) {
+            if (reachable) {
+                this.platform.log.info(this.device.room, 'can be reached again.');
+            } else {
+                this.platform.log.warn(this.device.room, 'cannot be reached', this.localAddress ?
+                    'over ECHONET Lite or MELView' : 'through MELView', '- Home shows it as not responding.');
+            }
+        }
+        this.reachable = reachable;
+        for (const uuid of this.uuids()) {
+            try {
+                await this.matter.updateAccessoryState(uuid, 'bridgedDeviceBasicInformation', {reachable});
+            } catch (e) {
+                this.platform.log.debug('Failed to push reachability for', this.device.room, String(e));
+            }
+        }
+    }
+
     private async pushOutdoorState(): Promise<void> {
         if (!this.outdoorUuid) {
             return;
@@ -522,12 +820,13 @@ export class MelviewMatterAccessory {
      * So they are only declared for a unit that can run in auto, and declaring
      * the deadband is what asks Homebridge 2.5+ for the feature.
      */
-    private thermostatState(includeLimits: boolean): ThermostatState {
+    private thermostatState(includeLimits: boolean): ThermostatStateWithRunning {
         const limits = this.setpointLimits();
-        const base: ThermostatState = {
+        const base: ThermostatStateWithRunning = {
             localTemperature: toCentiDegrees(this.state.roomtemp) ?? null,
             systemMode: workModeToSystemMode(this.state, this.autoMode),
             ...occupiedSetpoints(this.state.settemp, limits),
+            thermostatRunningState: runningStateFor(this.state),
         };
         if (this.autoMode) {
             base.thermostatRunningMode = runningModeFor(this.state);
@@ -629,6 +928,14 @@ export class MelviewMatterAccessory {
         }, jitterMs);
         this.platform.registerPollingInterval(startTimeout);
 
+        if (this.localAddress) {
+            // Ask straight away: whether the unit answers decides how the first
+            // command goes.
+            this.pollLocal();
+            const localInterval = setInterval(() => this.pollLocal(), localTiming.pollMs);
+            this.platform.registerPollingInterval(localInterval);
+        }
+
         if (this.energyStore) {
             const energyStart = setTimeout(() => {
                 this.pollEnergy();
@@ -679,6 +986,10 @@ export class MelviewMatterAccessory {
         if (!service || this.pollInFlight || this.pendingCommands > 0) {
             return;
         }
+        if (this.localState === 'ok' && Date.now() - this.lastMelviewPollAt < localTiming.melviewPollWhileLocalMs) {
+            return;
+        }
+        this.lastMelviewPollAt = Date.now();
         this.pollInFlight = true;
         const revision = this.commandRevision;
         service.getStatus(this.device.unitid)
@@ -691,11 +1002,15 @@ export class MelviewMatterAccessory {
                     this.pollFailing = false;
                     this.platform.log.info('MELView is reachable again for', this.device.room);
                 }
-                this.device.state = s;
+                this.melviewFailures = 0;
+                this.device.state = this.mergeMelviewState(s);
                 this.reportFault(s);
                 await this.pushState();
+                await this.updateReachable();
             })
-            .catch(e => {
+            .catch(async e => {
+                this.melviewFailures++;
+                await this.updateReachable();
                 const message = e instanceof Error ? e.message : String(e);
                 if (!this.pollFailing) {
                     this.pollFailing = true;
@@ -708,6 +1023,138 @@ export class MelviewMatterAccessory {
             .finally(() => {
                 this.pollInFlight = false;
             });
+    }
+
+    /**
+     * MELView's view of the unit, as the plugin keeps it. While the unit
+     * answers locally, its own reading is the truth for what ECHONET reads:
+     * MELView only hears of a local change later, and must not undo it in
+     * Home. MELView still supplies everything ECHONET does not, and a half
+     * degree setpoint, which ECHONET reads as a whole degree.
+     */
+    private mergeMelviewState(s: State): State {
+        const current = this.device.state;
+        if (this.localState !== 'ok' || !current) {
+            return s;
+        }
+        const merged: State = {...s, power: current.power, setmode: current.setmode, setfan: current.setfan,
+            settemp: current.settemp};
+        const melviewSetpoint = Number.parseFloat(s.settemp);
+        const localSetpoint = Number.parseFloat(current.settemp);
+        if (!Number.isInteger(melviewSetpoint) && Math.abs(melviewSetpoint - localSetpoint) <= 0.5 &&
+            Date.now() - this.lastLocalSetpointAt > localTiming.melviewSetpointStaleMs) {
+            merged.settemp = s.settemp;
+        }
+        return merged;
+    }
+
+    /** Read the unit over ECHONET Lite, and give Home anything that changed. */
+    private pollLocal(): void {
+        const client = this.platform.echonet;
+        const address = this.localAddress;
+        if (!client?.started || !address || this.localPollInFlight || this.pendingCommands > 0) {
+            return;
+        }
+        if (this.localState !== 'ok' && Date.now() < this.localRetryAt) {
+            return;
+        }
+        this.localPollInFlight = true;
+        const revision = this.commandRevision;
+        client.get(address, READ_EPCS)
+            .then(async properties => {
+                const reading = readingFromProperties(properties);
+                if (reading.power === undefined) {
+                    throw new Error('the unit gave no power state');
+                }
+                this.localSucceeded();
+                if (reading.energyWh !== undefined) {
+                    await this.pushActivePower(this.power.update(reading.energyWh, reading.power === 1, Date.now()));
+                }
+                // A reading taken before a command may arrive after it.
+                if (revision !== this.commandRevision || !this.device.state) {
+                    return;
+                }
+                if (this.mergeLocalReading(reading)) {
+                    await this.pushState();
+                }
+            })
+            .catch(e => this.localFailed(e))
+            .finally(() => {
+                this.localPollInFlight = false;
+            });
+    }
+
+    /** Fold a local reading into the state. @returns whether anything Home shows changed. */
+    private mergeLocalReading(reading: LocalReading): boolean {
+        const state = this.state;
+        const before = JSON.stringify([state.power, state.setmode, state.setfan, state.settemp, state.roomtemp,
+            state.outdoortemp]);
+        const now = Date.now();
+        for (const field of HELD_FIELDS) {
+            const value = reading[field];
+            if (value === undefined) {
+                continue;
+            }
+            const held = this.holds.get(field);
+            if (held && now < held.until && !sameValue(field, value, held.value)) {
+                // Not there yet: keep showing what was asked for.
+                continue;
+            }
+            this.holds.delete(field);
+            if (field === 'settemp') {
+                // Keep a half degree MELView or Home gave, which reads as this whole one.
+                if (!sameValue(field, value, Number.parseFloat(state.settemp))) {
+                    state.settemp = String(value);
+                }
+            } else {
+                state[field] = value;
+            }
+        }
+        // ECHONET reads whole degrees; keep MELView's finer reading unless they disagree.
+        for (const field of ['roomtemp', 'outdoortemp'] as const) {
+            const value = reading[field];
+            if (value !== undefined && !(Math.abs(Number.parseFloat(state[field] ?? '') - value) < 1)) {
+                state[field] = String(value);
+            }
+        }
+        return JSON.stringify([state.power, state.setmode, state.setfan, state.settemp, state.roomtemp,
+            state.outdoortemp]) !== before;
+    }
+
+    private localSucceeded(): void {
+        this.localFailures = 0;
+        if (this.localState !== 'ok') {
+            this.platform.log.info(this.localState === 'down' ? 'ECHONET Lite answers again from' : 'Talking to',
+                this.device.room, 'directly over ECHONET Lite at', this.localAddress,
+                '- changes apply at once, without MELView.');
+            this.localState = 'ok';
+            void this.updateReachable();
+        }
+    }
+
+    private localFailed(error: unknown): void {
+        const message = error instanceof Error ? error.message : String(error);
+        if (this.localState === 'ok') {
+            this.localFailures++;
+            this.platform.log.debug('ECHONET Lite miss for', this.device.room, `(${this.localFailures}):`, message);
+            if (this.localFailures >= localTiming.failuresBeforeDown) {
+                this.localState = 'down';
+                this.localRetryAt = Date.now() + localTiming.retryMs;
+                this.platform.log.warn('Lost ECHONET Lite contact with', this.device.room, '-', message,
+                    '- using MELView, which is slower, until it answers again.');
+                // Its meter can no longer be read, so its power is not known.
+                this.power.reset();
+                void this.pushActivePower(null);
+                void this.updateReachable();
+            }
+            return;
+        }
+        if (this.localState === 'unknown' && this.localRetryAt === 0) {
+            this.platform.log.info(this.device.room, 'does not answer ECHONET Lite at', this.localAddress, '-',
+                message + '. Using MELView, which is slower. Check that EchonetLite is on for the unit',
+                '(Wi-Fi Control app, Edit unit) and that Homebridge can reach it: see the README.');
+        }
+        this.localRetryAt = Date.now() + (this.localState === 'down' ? localTiming.retryMs : localTiming.probeRetryMs);
     }
 
     private resolvePollIntervalMs(): number {

@@ -280,11 +280,26 @@ export class MelviewService {
      * @param commandChain any additional commands to be executed in chain.
      */
     public async command(command : Command, ...commandChain: Command[]): Promise<CommandResponse> {
-      const allComms = [command, ...commandChain].map(c => c.execute()).join(',');
+      return this.send([command, ...commandChain], true);
+    }
+
+    /**
+     * Issue a command through MELView alone, without the unit's `/smart` fast
+     * path. For a unit Homebridge already reaches over ECHONET Lite: what is
+     * left for MELView (a half degree) gains nothing from `/smart`, which a unit
+     * on another subnet refuses anyway.
+     */
+    public async commandViaCloud(command : Command, ...commandChain: Command[]): Promise<CommandResponse> {
+      return this.send([command, ...commandChain], false);
+    }
+
+    private async send(commands: Command[], allowFastPath: boolean): Promise<CommandResponse> {
+      const [command] = commands;
+      const allComms = commands.map(c => c.execute()).join(',');
       const unitID = command.getUnitID();
 
       // Only ask for a token when the fast path can use one, as the app does.
-      const tryFastPath = this.localFastPathUsable(command);
+      const tryFastPath = allowFastPath && this.localFastPathUsable(command);
       const rBody = await this.postCommand(unitID, allComms, tryFastPath);
       if (tryFastPath && rBody.lc && rBody.lc.length > 0) {
         const outcome = await this.dispatchLocalCommand(command, rBody.lc);

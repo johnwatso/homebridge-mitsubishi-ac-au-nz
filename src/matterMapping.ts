@@ -48,6 +48,12 @@ export const FanModeSequence = {
     OffLowMedHighAuto: 2,
 } as const;
 
+/** MELView's `automode`: which way a unit in auto is working. */
+const AutoDirection = {
+    Heating: 2,
+    Cooling: 3,
+} as const;
+
 /** Matter Thermostat::ThermostatRunningMode, an AutoMode-only attribute. */
 export const ThermostatRunningMode = {
     Off: 0,
@@ -73,9 +79,9 @@ export function fromCentiDegrees(centi: number): number {
  * MELView work mode + power -> Matter Thermostat systemMode.
  *
  * Matter rejects the Auto systemMode unless the thermostat has the AutoMode
- * feature, which the plugin asks for only on units that can run in auto. A
- * unit without it that is somehow in auto is shown as whichever way it is
- * currently working.
+ * feature, which the plugin only asks for when Auto is shown. A unit in auto
+ * without it is shown as whichever way it is working: MELView's `automode`
+ * when it says, else the way the room has to go to reach the setpoint.
  */
 export function workModeToSystemMode(state: State, autoMode = false): number {
     if (state.power === 0) {
@@ -89,6 +95,9 @@ export function workModeToSystemMode(state: State, autoMode = false): number {
         case WorkMode.AUTO:
             if (autoMode) {
                 return SystemMode.Auto;
+            }
+            if (state.automode === AutoDirection.Heating || state.automode === AutoDirection.Cooling) {
+                return state.automode === AutoDirection.Heating ? SystemMode.Heat : SystemMode.Cool;
             }
             return Number.parseFloat(state.roomtemp) < Number.parseFloat(state.settemp) ?
                 SystemMode.Heat : SystemMode.Cool;
@@ -107,7 +116,7 @@ export function workModeToSystemMode(state: State, autoMode = false): number {
  * currently heating (2) or cooling (3).
  */
 export function runningModeFor(state: State): number {
-    if (state.power === 0) {
+    if (state.power === 0 || state.standby === 1) {
         return ThermostatRunningMode.Off;
     }
     if (state.setmode === WorkMode.HEAT) {
@@ -117,14 +126,49 @@ export function runningModeFor(state: State): number {
         return ThermostatRunningMode.Cool;
     }
     if (state.setmode === WorkMode.AUTO) {
-        if (state.automode === 2) {
+        if (state.automode === AutoDirection.Heating) {
             return ThermostatRunningMode.Heat;
         }
-        if (state.automode === 3) {
+        if (state.automode === AutoDirection.Cooling) {
             return ThermostatRunningMode.Cool;
         }
     }
     return ThermostatRunningMode.Off;
+}
+
+/** Matter Thermostat::RelayState, as matter.js takes it. */
+export interface RunningState {
+    heat: boolean;
+    cool: boolean;
+    fan: boolean;
+}
+
+/**
+ * What the unit is doing right now, for thermostatRunningState, which Home
+ * shows as heating, cooling or idle. It needs no feature, so it stays when
+ * Auto is hidden. MELView's `standby` is set while the unit holds off, as when
+ * it defrosts or warms up before blowing, so the unit is idle then. Dry runs
+ * the compressor as cooling does.
+ */
+export function runningStateFor(state: State): RunningState {
+    const idle = {heat: false, cool: false, fan: false};
+    if (state.power !== 1 || state.standby === 1) {
+        return idle;
+    }
+    switch (state.setmode) {
+        case WorkMode.HEAT:
+            return {heat: true, cool: false, fan: true};
+        case WorkMode.COOL:
+        case WorkMode.DRY:
+            return {heat: false, cool: true, fan: true};
+        case WorkMode.FAN:
+            return {heat: false, cool: false, fan: true};
+        case WorkMode.AUTO:
+            return {heat: state.automode === AutoDirection.Heating, cool: state.automode === AutoDirection.Cooling,
+                fan: true};
+        default:
+            return idle;
+    }
 }
 
 /**

@@ -364,6 +364,20 @@ test('a unit with no known LAN address is never handed local delivery', async ()
     assert.equal(calls.filter(c => c.url.includes('/smart')).length, 0);
 });
 
+test('a command for MELView alone never asks for the LAN shortcut, even with a LAN address', async () => {
+    const {calls} = stubFetch([loginResponse(), acceptedCommandResponse()]);
+    const log = recordingLog();
+
+    await service(log).commandViaCloud(command('http://192.168.1.50/smart'));
+
+    const payloads = commandPayloads(calls);
+    assert.equal(payloads.length, 1);
+    assert.equal(payloads[0].lc, undefined);
+    assert.equal(payloads[0].commands, 'PW1');
+    assert.equal(calls.filter(c => c.url.includes('/smart')).length, 0);
+    assert.deepEqual(log.warnings, []);
+});
+
 test('an unreachable unit is retried later, unlike a refusal', async () => {
     const {calls} = stubFetch([loginResponse(), acceptedCommandResponse(), acceptedCommandResponse(),
         acceptedCommandResponse()]);
