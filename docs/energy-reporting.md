@@ -61,6 +61,21 @@ Resolution is about 100 Wh, and Mitsubishi labels the figures as estimates.
     the Matter fixes.
   - The value is `null` until the first report arrives, and is only pushed when
     it changes (energy events aren't throttled).
+- **The total, from the unit's own meter.** A unit under local control reports
+  its lifetime energy meter (ECHONET Lite EPC 0x85, read every 5 seconds), and
+  once it has, that meter carries the total Home is given. It is kept in the
+  same ledger file, as `meter`.
+  - It starts from the total Home already has, so the figure carries on, and
+    grows by the meter's 100 Wh steps from then on: minutes behind the unit,
+    not an hour.
+  - MELView's report is still fetched. While the meter is being read it adds
+    nothing, as the meter has already counted that use. While the unit cannot
+    be read locally, MELView carries the total; the meter's next step covers
+    that time too, so the part MELView already gave is not added again.
+  - The meter is a lifetime count, so a step after a restart or an outage
+    covers the whole gap. A reading that goes backwards (a reset or replaced
+    adaptor), or that would mean drawing more than 10 kW, is taken as the new
+    starting point and adds nothing.
 - **Live power, from the unit's own meter.** Neither MELView nor ECHONET Lite
   reports power draw. A unit under local control does report its energy meter
   (ECHONET Lite EPC 0x85, read every 5 seconds), which a mac578 counts in
@@ -75,7 +90,7 @@ Resolution is about 100 Wh, and Mitsubishi labels the figures as estimates.
     most that over the time since.
   - At 1 kW a step comes every 6 minutes, so the reading moves every few
     minutes. It is measured, not estimated from MELView's hourly totals.
-  - Cumulative energy still comes from MELView's hourly report.
+  - Its total comes from the same meter (above).
 
 ## What Apple Home shows (caveats)
 
@@ -83,8 +98,9 @@ Resolution is about 100 Wh, and Mitsubishi labels the figures as estimates.
   whole-home total in the iOS 27 Energy view but aren't listed per device.
   Live tile wattage is only shown for outlets. (Both observed by
   homebridge-shelly-matter; not yet confirmed for an air conditioner.)
-- **Lag.** Usage lands up to an hour or more late, in ~100 Wh steps. Live
-  power trails the unit by a few minutes, for the same 100 Wh steps.
+- **Lag.** Under local control, usage and live power trail the unit by a few
+  minutes, in the meter's 100 Wh steps. Without it, usage comes from MELView and
+  lands up to an hour or more late, in ~100 Wh steps.
 - **Supported units.** Energy Monitoring is only available on some models; see
   Mitsubishi's list.
 

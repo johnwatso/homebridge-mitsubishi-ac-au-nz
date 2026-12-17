@@ -15,6 +15,8 @@ const ROOMS_SERVICE = 'rooms.aspx';
 const COMMAND_SERVICE = 'unitcommand.aspx';
 const CAPABILITIES_SERVICE = 'unitcapabilities.aspx';
 const ENERGY_SERVICE = 'energyreport.aspx';
+/** The app's Edit unit page. Asked with only an id it is a read; edits send more fields. */
+const UNIT_EDIT_SERVICE = 'unitedit.aspx';
 /**
  * API version the Wi-Fi Control app sends. In its bundle this is a single
  * `app.apiversion`, sent as `v` on unitcommand, unitcapabilities and
@@ -255,6 +257,17 @@ export class MelviewService {
         throw new Error('MELView returned an invalid unit inventory.');
       }
       return buildings;
+    }
+
+    /**
+     * The unit's Wi-Fi adaptor firmware (e.g. "43.00"), as the Wi-Fi Control
+     * app's Edit unit page shows it, or undefined when MELView gives none.
+     */
+    public async adaptorVersion(unitID: string): Promise<string | undefined> {
+      // Only the id: anything more is an edit (or, with "delete", a removal).
+      const page = await this.authedRequest<{version?: unknown}>(UNIT_EDIT_SERVICE, {id: unitID});
+      const version = isRecord(page) && typeof page.version === 'string' ? page.version.trim() : '';
+      return version.length > 0 ? version : undefined;
     }
 
     /**

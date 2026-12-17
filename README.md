@@ -42,9 +42,10 @@ Full breakdown: [what changed vs the original](docs/modernization.md).
 - **Power** and **mode** (heat / cool), matched to each unit's real capabilities. **Auto** is off by default, because Apple Home sends a choice of Auto on an air conditioner as Cool; turn it on with `"autoMode": true`. A unit put in auto elsewhere shows whether it is heating or cooling.
 - **Heating, cooling or idle** — Home sees what the unit is doing, including idle while it defrosts or warms up.
 - **No Response when it really is unreachable** — when neither ECHONET Lite nor MELView can reach the unit, Home shows it as not responding instead of its last known state.
-- **Fan speed** via the Matter FanControl cluster: the slider, the Low/Medium/High fan modes (the unit's lowest, middle and highest stage), and Auto fan on units that have it.
+- **Fan speed** via the Matter FanControl cluster: the slider, the Low/Medium/High fan modes (the unit's lowest, middle and highest stage), and Auto fan on units that have it. Turning the unit on from Home keeps the fan as it was, though Home sends 100% with every turn-on (`"ignoreTurnOnFullFan": false` passes it on).
 - **Target & room temperature** within each unit's supported range.
-- **Energy** — cumulative use from MELView, plus live power from the unit's own meter with local control. See [energy-reporting.md](docs/energy-reporting.md).
+- **Energy** — usage and live power from the unit's own meter under local control, a few minutes behind the unit; MELView's hourly report otherwise. See [energy-reporting.md](docs/energy-reporting.md).
+- **Accessory details like a factory accessory** — Home shows the indoor unit's model and the Wi-Fi adaptor's firmware.
 - **Outdoor temperature** *(optional)* — as a separate Matter temperature-sensor tile.
 - **Dry mode** *(optional)* — maps to Matter `SystemMode.Dry` (best-effort).
 - **Multi-ecosystem** — share the same accessory with Google Home, Alexa, and SmartThings.
@@ -81,7 +82,7 @@ Minimal `config.json`:
 - **[Changelog](CHANGELOG.md)** — what changed in each release.
 
 ## Energy reporting
-Units with MELView Energy Monitoring report cumulative energy to iOS 27's Apple Home **Energy** view via the Matter Electrical Energy Measurement cluster. This shipped in 1.4.0. See [docs/energy-reporting.md](docs/energy-reporting.md) for data-source and display caveats.
+Units with MELView Energy Monitoring report cumulative energy to iOS 27's Apple Home **Energy** view via the Matter Electrical Energy Measurement cluster. Under local control, the total and live power come from the unit's own meter, so they are minutes behind the unit rather than an hour. See [docs/energy-reporting.md](docs/energy-reporting.md) for data-source and display caveats.
 
 ## Credits & license
 Builds on [`aurc/melview-mitsubishi-au-nz`](https://github.com/aurc/melview-mitsubishi-au-nz) and the MELView reverse-engineering notes from [`NovaGL/diy-melview`](https://github.com/NovaGL/diy-melview). Licensed under [Apache-2.0](LICENSE).

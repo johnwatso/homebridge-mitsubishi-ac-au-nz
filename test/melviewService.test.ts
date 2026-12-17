@@ -476,3 +476,14 @@ test('a refusal names the address and stands down for good', async () => {
     assert.equal(calls.filter(c => c.url.includes('/smart')).length, 1,
         'a refused endpoint should not be probed again');
 });
+
+test('the adaptor firmware is read from the Edit unit page, asking with only the unit id', async () => {
+    const page = (body: unknown) => new Response(JSON.stringify(body), {status: 200});
+    const {calls} = stubFetch([loginResponse(), page({id: 277082, version: ' 43.00 ', echonet: 1}), page({id: 277082})]);
+    const s = service();
+    assert.equal(await s.adaptorVersion('277082'), '43.00');
+    assert.ok(calls[1].url.endsWith('/unitedit.aspx'), calls[1].url);
+    // Anything more than the id would be an edit, or with "delete", a removal.
+    assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {id: '277082'});
+    assert.equal(await s.adaptorVersion('277082'), undefined, 'no version given');
+});

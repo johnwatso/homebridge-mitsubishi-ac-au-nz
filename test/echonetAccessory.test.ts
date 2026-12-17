@@ -2,7 +2,12 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {API, Logger, MatterAccessory, PlatformConfig} from 'homebridge';
 
-import {Capabilities, CommandResponse, State, Unit, WorkMode} from '../src/data';
+import {mkdtempSync, readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+
+import {Capabilities, CommandResponse, EnergyReport, State, Unit, WorkMode} from '../src/data';
+import {EnergyLedgerStore} from '../src/energy';
 import {commandTiming, localTiming, MelviewMatterAccessory} from '../src/matterAccessory';
 import {EPC, Property} from '../src/echonet';
 import {Command} from '../src/melviewCommand';
@@ -104,17 +109,26 @@ interface Rig {
     pushes: number;
     infos: string[];
     warns: string[];
+    /** What MELView's energy report answers. */
+    energyReport: EnergyReport;
     poll(): Promise<void>;
     pollMelview(state: State): Promise<void>;
+    pollEnergy(): Promise<void>;
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 5));
 
-async function rig(options: {echonet?: boolean; reachable?: boolean; config?: Record<string, unknown>} = {}):
-    Promise<Rig> {
+async function rig(options: {
+    echonet?: boolean; reachable?: boolean; config?: Record<string, unknown>;
+    /** Homebridge storage for a unit with MELView energy monitoring. */
+    energyDir?: string;
+} = {}): Promise<Rig> {
     const fake = new FakeUnit();
     fake.reachable = options.reachable ?? true;
     const unit = device();
+    if (options.energyDir) {
+        unit.capabilities!.hasenergy = 1;
+    }
     const cloud: string[] = [];
     const shortcut: boolean[] = [];
     let statusReads = 0;
@@ -144,7 +158,7 @@ async function rig(options: {echonet?: boolean; reachable?: boolean; config?: Re
     const p = {
         log,
         config: (options.config ?? {}) as PlatformConfig,
-        api: {matter} as unknown as API,
+        api: {matter, user: {storagePath: () => options.energyDir}} as unknown as API,
         echonet: options.echonet === false ? undefined : fake.client,
         melviewService: {
             command: async (first: Command, ...rest: Command[]) => send([first, ...rest], true),
@@ -156,14 +170,16 @@ async function rig(options: {echonet?: boolean; reachable?: boolean; config?: Re
                 }
                 return nextStatus!;
             },
+            energyReport: async () => r.energyReport,
         },
         registerPollingInterval: (timer: NodeJS.Timeout) => clearInterval(timer),
     } as unknown as MelviewMitsubishiHomebridgePlatform;
     const controller = new MelviewMatterAccessory(p, unit);
     const accessory = controller.buildAccessories()[0];
-    const internals = controller as unknown as {pollLocal(): void; pollOnce(): void};
+    const internals = controller as unknown as {pollLocal(): void; pollOnce(): void; pollEnergy(): void};
     const r: Rig = {
         controller, accessory, unit, fake, cloud, shortcut, infos, warns, updates, cloudResponse: {}, melviewFails: false,
+        energyReport: {energy: []} as unknown as EnergyReport,
         get statusReads() {
             return statusReads;
         },
@@ -180,6 +196,10 @@ async function rig(options: {echonet?: boolean; reachable?: boolean; config?: Re
         pollMelview: async (state: State) => {
             nextStatus = state;
             internals.pollOnce();
+            await settle();
+        },
+        pollEnergy: async () => {
+            internals.pollEnergy();
             await settle();
         },
     };
@@ -424,6 +444,62 @@ test('live power comes from the unit\'s meter: 0 when off, measured once it step
     }
 });
 
+test('the energy total follows the unit\'s meter, with MELView only filling in while it cannot be read', async () => {
+    const realNow = Date.now;
+    let clock = 1_000_000_000;
+    Date.now = () => clock;
+    const saved = {...localTiming};
+    localTiming.retryMs = 0;
+    try {
+        const dir = mkdtempSync(path.join(tmpdir(), 'mitsubishi-meter-'));
+        const store = new EnergyLedgerStore(path.join(dir, 'mitsubishi-ac-au-nz'), 'unit-1');
+        store.save({settledWh: 5000, hours: {}});
+        const r = await rig({energyDir: dir});
+        const energy = () => (lastPushed(r, 'electricalEnergyMeasurement', 'cumulativeEnergyImported') as {energy: number})?.energy;
+        const report = (wh: number) => {
+            const hour = new Date();
+            r.energyReport = {energy: [{date: `${hour.getFullYear()}-${hour.getMonth() + 1}-${hour.getDate()} ${hour.getHours()}:00:00`,
+                used: wh}]} as unknown as EnergyReport;
+        };
+
+        r.fake.properties.set(EPC.energy, meter(1_000_000));
+        await r.poll();
+        assert.ok(r.infos.some(i => i.includes('now follows the unit\'s own meter')), JSON.stringify(r.infos));
+        assert.equal(energy(), undefined, 'the total carries on unchanged, so nothing to push');
+        clock += 6 * 60_000;
+        r.fake.properties.set(EPC.energy, meter(1_000_100));
+        await r.poll();
+        assert.equal(energy(), 5_100_000, 'mWh, minutes after the use');
+
+        // MELView reports the same 100 Wh an hour later: already counted.
+        report(100);
+        await r.pollEnergy();
+        assert.equal(energy(), 5_100_000);
+
+        // The unit cannot be read locally; MELView carries the total.
+        r.fake.reachable = false;
+        await r.poll();
+        await r.poll();
+        await r.poll();
+        clock += 2 * 60_000;
+        report(400);
+        await r.pollEnergy();
+        assert.equal(energy(), 5_400_000);
+
+        // Back: the meter's step covers the outage, which Home already has 300 Wh of.
+        r.fake.reachable = true;
+        clock += 30 * 60_000;
+        r.fake.properties.set(EPC.energy, meter(1_000_600));
+        await r.poll();
+        assert.equal(energy(), 5_600_000);
+        assert.equal(JSON.parse(readFileSync(path.join(dir, 'mitsubishi-ac-au-nz', 'energy-unit-1.json'), 'utf8')).meter.totalWh,
+            5600, 'kept across restarts');
+    } finally {
+        Date.now = realNow;
+        Object.assign(localTiming, saved);
+    }
+});
+
 test('a unit without local control, or with energy off, gets no live power', async () => {
     assert.ok(!('electricalPowerMeasurement' in (await rig({echonet: false})).accessory.clusters));
     assert.ok(!('electricalPowerMeasurement' in (await rig({config: {energy: false}})).accessory.clusters));
@@ -470,4 +546,59 @@ test('MELView must fail three polls in a row before a unit it alone reaches is n
     r.melviewFails = false;
     await r.pollMelview(device().state!);
     assert.equal(lastPushed(r, 'bridgedDeviceBasicInformation', 'reachable'), true);
+});
+
+test('the log says what Home asked for with each change, including writes taken as the plugin\'s own', async () => {
+    const r = await rig();
+    const handlers = r.accessory.handlers!;
+    await Promise.all([
+        handlers.onOff!.on!(undefined),
+        handlers.fanControl!.fanModeChange!({fanMode: 3} as never),
+        handlers.fanControl!.percentSettingChange!({percentSetting: 100} as never),
+    ]);
+    const asked = r.infos.find(i => i.startsWith('Home asked'));
+    assert.ok(asked, JSON.stringify(r.infos));
+    assert.match(asked!, /^Home asked Lounge for on, fan High \(\+\d+ ms\), fan 100% \(\+\d+ ms\)\.$/);
+    assert.ok(r.infos.some(i => i.startsWith('Applied PW1,FS6')), JSON.stringify(r.infos));
+});
+
+test('a 100% fan Home adds to a turn-on keeps the fan as it was', async () => {
+    const r = await rig();
+    const handlers = r.accessory.handlers!;
+    await r.controller.pushState();
+    const fanBefore = lastPushed(r, 'fanControl', 'percentSetting');
+    // As captured live: on, then 100% 26 ms later, from off with the fan on auto.
+    await Promise.all([handlers.onOff!.on!(undefined), handlers.fanControl!.percentSettingChange!({percentSetting: 100} as never)]);
+    assert.deepEqual(r.fake.sets.map(set => set.map(p => p.epc)), [[EPC.power]], 'only power, no fan speed');
+    assert.equal(r.unit.state!.setfan, 0, 'still auto fan');
+    assert.ok(r.infos.some(i => i.startsWith('Home added a 100% fan to turning Lounge on')), JSON.stringify(r.infos));
+    assert.equal(lastPushed(r, 'fanControl', 'percentSetting'), fanBefore, 'Home is shown the fan as it was');
+    assert.notEqual(fanBefore, 100);
+});
+
+test('a 100% fan is still sent while the unit runs, or with a fan mode, or as another speed', async () => {
+    const on = await rig();
+    on.fake.properties.set(EPC.power, Buffer.from([0x30]));
+    await on.poll();
+    await on.accessory.handlers!.fanControl!.percentSettingChange!({percentSetting: 100} as never);
+    assert.deepEqual(on.fake.sets.at(-1)!.map(p => [p.epc, [...p.edt]]), [[EPC.fan, [0x36]]], 'running: full speed asked for');
+
+    const named = await rig();
+    await Promise.all([named.accessory.handlers!.onOff!.on!(undefined),
+        named.accessory.handlers!.fanControl!.fanModeChange!({fanMode: 3} as never),
+        named.accessory.handlers!.fanControl!.percentSettingChange!({percentSetting: 100} as never)]);
+    assert.ok(named.fake.sets.at(-1)!.some(p => p.epc === EPC.fan), 'High with it is a request');
+
+    const other = await rig();
+    await Promise.all([other.accessory.handlers!.onOff!.on!(undefined),
+        other.accessory.handlers!.fanControl!.percentSettingChange!({percentSetting: 60} as never)]);
+    assert.ok(other.fake.sets.at(-1)!.some(p => p.epc === EPC.fan), '60% is a request');
+});
+
+test('with ignoreTurnOnFullFan off, the 100% fan Home adds to a turn-on is sent', async () => {
+    const r = await rig({config: {ignoreTurnOnFullFan: false}});
+    const handlers = r.accessory.handlers!;
+    await Promise.all([handlers.onOff!.on!(undefined), handlers.fanControl!.percentSettingChange!({percentSetting: 100} as never)]);
+    assert.deepEqual(r.fake.sets.at(-1)!.map(p => [p.epc, [...p.edt]]), [[EPC.power, [0x30]], [EPC.fan, [0x36]]]);
+    assert.ok(!r.infos.some(i => i.startsWith('Home added')), JSON.stringify(r.infos));
 });

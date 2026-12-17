@@ -7,13 +7,15 @@ import {Range, State, Unit, WorkMode} from './data';
 import {applyCommandResponse} from './data';
 import {Command, CommandFanCode, CommandPower, CommandTemperature, CommandWorkMode} from './melviewCommand';
 import {
+    applyCloudTotal,
     applyHourlyUsage,
-    cumulativeWh,
+    applyMeterReading,
     emptyLedger,
     EnergyLedger,
     EnergyLedgerStore,
     energyPollStartDate,
     parseHourlyUsage,
+    publishedWh,
 } from './energy';
 import {fanCodeForLevel, hasAutoFan} from './fanMapping';
 import {
@@ -147,7 +149,24 @@ interface PendingWrite {
     build: () => Command[] | undefined;
     resolve: () => void;
     reject: (error: unknown) => void;
+    /** Writes the batch looks at together: a turn-on, a fan percentage of 100, any other fan write. */
+    kind?: 'turnOn' | 'fullFan' | 'fan';
+    /** When it arrived. */
+    at: number;
 }
+
+/**
+ * Apple Home adds a fan write of 100% to a turn-on by itself, 26 ms after the
+ * on in a live capture, whatever the fan was set to; a fan change made in Home
+ * is a separate action. A 100% this close to the on is taken as Home's.
+ */
+export const TURN_ON_FAN_WINDOW_MS = 500;
+
+/** Matter SystemMode and FanMode values, named for the log. */
+const SYSTEM_MODE_NAMES: Record<number, string> = {
+    0: 'Off', 1: 'Auto', 3: 'Cool', 4: 'Heat', 5: 'Emergency Heat', 6: 'Precooling', 7: 'Fan Only', 8: 'Dry', 9: 'Sleep',
+};
+const FAN_MODE_NAMES: Record<number, string> = {0: 'Off', 1: 'Low', 2: 'Medium', 3: 'High', 4: 'On', 5: 'Auto', 6: 'Smart'};
 
 /** Prefer the user's MELView name over the Wi-Fi module's default MAC label. */
 function accessoryName(device: Unit): string {
@@ -175,6 +194,8 @@ export class MelviewMatterAccessory {
     private readonly modeSupport: ModeSupport;
     /** The thermostat carries Matter's AutoMode feature (Homebridge 2.5+), for units that can run in auto. */
     private readonly autoMode: boolean;
+    /** Leave out the 100% fan Home adds to a turn-on (`ignoreTurnOnFullFan`, on unless set false). */
+    private readonly ignoreTurnOnFullFan: boolean;
     /** The fan cluster carries Matter's Auto feature (Homebridge 2.5+), for units with auto fan. */
     private readonly autoFan: boolean;
     private lastFaultKey?: string;
@@ -184,6 +205,8 @@ export class MelviewMatterAccessory {
     private energyLedger: EnergyLedger = emptyLedger();
     /** False until a ledger is restored or the first report arrives, so Home sees null, not a fake 0. */
     private energyKnown = false;
+    /** When the unit's meter was last read over ECHONET Lite; 0 before that. */
+    private meterReadAt = 0;
     private pollInFlight = false;
     /** True while polls are failing, so an outage is logged once rather than every poll. */
     private pollFailing = false;
@@ -219,6 +242,8 @@ export class MelviewMatterAccessory {
     private static readonly DEFAULT_POLL_SECONDS = 10;
     private static readonly MIN_POLL_SECONDS = 5;
     private static readonly MAX_POLL_SECONDS = 120;
+    /** A meter read this recently is taken to be counting what MELView reports. */
+    private static readonly METER_LIVE_MS = 60 * 1000;
     /** MELView buckets usage hourly, so there's nothing to gain from polling energy often. */
     private static readonly ENERGY_POLL_MS = 15 * 60 * 1000;
 
@@ -237,6 +262,7 @@ export class MelviewMatterAccessory {
         // Auto is only shown when asked for.
         this.autoMode = composable && exposesAutoMode(this.modeSupport) && platform.config.autoMode === true;
         this.autoFan = composable && hasAutoFan(device.capabilities);
+        this.ignoreTurnOnFullFan = platform.config.ignoreTurnOnFullFan !== false;
         if (this.exposesOutdoor()) {
             this.outdoorUuid = this.matter.uuid.generate(device.unitid + '-outdoor');
         }
@@ -302,7 +328,8 @@ export class MelviewMatterAccessory {
             deviceType: this.acDeviceType(),
             serialNumber: this.device.unitid,
             manufacturer: 'Mitsubishi Electric',
-            model: this.device.capabilities?.adaptortype ?? 'Mitsubishi AC',
+            model: this.model(),
+            ...(this.device.adaptorVersion ? {firmwareRevision: this.device.adaptorVersion} : {}),
             context: {unitid: this.device.unitid},
             clusters: {
                 onOff,
@@ -320,27 +347,29 @@ export class MelviewMatterAccessory {
             },
             handlers: {
                 onOff: {
-                    on: () => this.isEcho('onOff', true) ? undefined :
-                        this.respond(this.command(new CommandPower(1, this.device, this.platform))),
-                    off: () => this.isEcho('onOff', false) ? undefined :
-                        this.respond(this.command(new CommandPower(0, this.device, this.platform))),
+                    on: () => this.handle('on', 'onOff', true,
+                        () => this.queueCommands(() => [new CommandPower(1, this.device, this.platform)], 'turnOn')),
+                    off: () => this.handle('off', 'onOff', false,
+                        () => this.command(new CommandPower(0, this.device, this.platform))),
                 },
                 thermostat: {
                     systemModeChange: (a: {systemMode: number}) =>
-                        this.isEcho('systemMode', a.systemMode) ? undefined : this.respond(this.applySystemMode(a.systemMode)),
+                        this.handle(`mode ${SYSTEM_MODE_NAMES[a.systemMode] ?? a.systemMode}`, 'systemMode', a.systemMode,
+                            () => this.applySystemMode(a.systemMode)),
                     occupiedCoolingSetpointChange: (a: {occupiedCoolingSetpoint: number}) =>
-                        this.isEcho('occupiedCoolingSetpoint', a.occupiedCoolingSetpoint) ? undefined :
-                            this.respond(this.applySetpoint(a.occupiedCoolingSetpoint, WorkMode.COOL)),
+                        this.handle(`cooling setpoint ${a.occupiedCoolingSetpoint / 100}°`, 'occupiedCoolingSetpoint',
+                            a.occupiedCoolingSetpoint, () => this.applySetpoint(a.occupiedCoolingSetpoint, WorkMode.COOL)),
                     occupiedHeatingSetpointChange: (a: {occupiedHeatingSetpoint: number}) =>
-                        this.isEcho('occupiedHeatingSetpoint', a.occupiedHeatingSetpoint) ? undefined :
-                            this.respond(this.applySetpoint(a.occupiedHeatingSetpoint, WorkMode.HEAT)),
+                        this.handle(`heating setpoint ${a.occupiedHeatingSetpoint / 100}°`, 'occupiedHeatingSetpoint',
+                            a.occupiedHeatingSetpoint, () => this.applySetpoint(a.occupiedHeatingSetpoint, WorkMode.HEAT)),
                 },
                 fanControl: {
                     percentSettingChange: (a: {percentSetting: number | null}) =>
-                        this.isEcho('percentSetting', a.percentSetting) ? undefined :
-                            this.respond(this.applyFanPercentWrite(a.percentSetting)),
+                        this.handle(`fan ${a.percentSetting === null ? 'unset' : a.percentSetting + '%'}`, 'percentSetting',
+                            a.percentSetting, () => this.applyFanPercentWrite(a.percentSetting)),
                     fanModeChange: (a: {fanMode: number}) =>
-                        this.isEcho('fanMode', a.fanMode) ? undefined : this.respond(this.applyFanMode(a.fanMode)),
+                        this.handle(`fan ${FAN_MODE_NAMES[a.fanMode] ?? a.fanMode}`, 'fanMode', a.fanMode,
+                            () => this.applyFanMode(a.fanMode)),
                 },
             },
         };
@@ -369,6 +398,13 @@ export class MelviewMatterAccessory {
             ...(this.autoFan ? [requirements.FanControlServer.with('Auto')] : []),
         ];
         return stock.with(...composed);
+    }
+
+    /** The indoor unit's model when MELView knows it, as a factory accessory names itself. */
+    private model(): string {
+        const capabilities = this.device.capabilities;
+        const name = typeof capabilities?.modelname === 'string' ? capabilities.modelname.trim() : '';
+        return name || capabilities?.adaptortype || 'Mitsubishi AC';
     }
 
     private buildOutdoorAccessory(): MatterAccessory {
@@ -402,6 +438,8 @@ export class MelviewMatterAccessory {
      * refreshes these values from the unit's real state.
      */
     private lastPushed: Record<string, unknown> = {};
+    /** Home's writes since the last batch went out, for the log. */
+    private heard: {what: string; at: number}[] = [];
 
     /** Remember pushed values before the push, since the events fire during it. */
     private recordPushed(...states: object[]): void {
@@ -428,6 +466,35 @@ export class MelviewMatterAccessory {
 
     // ---- Home -> device handlers --------------------------------------------
 
+    /**
+     * One write from Home: noted for the log, then acted on unless it is the
+     * plugin's own value coming back.
+     */
+    private handle(what: string, attribute: string, value: unknown, apply: () => Promise<void>): Promise<void> | undefined {
+        const echo = this.isEcho(attribute, value);
+        this.heard.push({what: echo ? `${what} (its own value, ignored)` : what, at: Date.now()});
+        if (this.heard.length > 20) {
+            this.heard.shift();
+        }
+        return echo ? undefined : this.respond(apply());
+    }
+
+    /**
+     * Log what Home sent for the batch about to go out, with each write's delay
+     * after the first, so what reaches the unit can be traced to what was asked.
+     */
+    private logHeard(): void {
+        const since = this.firstWriteAt - 2000;
+        const heard = this.heard.filter(entry => entry.at >= since);
+        this.heard = [];
+        if (heard.length === 0) {
+            return;
+        }
+        const start = heard[0].at;
+        this.platform.log.info('Home asked', this.device.room, 'for',
+            heard.map((entry, i) => i === 0 ? entry.what : `${entry.what} (+${entry.at - start} ms)`).join(', ') + '.');
+    }
+
     /** What a Matter handler returns for queued work: see commandTiming. */
     private respond(task: Promise<void>): Promise<void> | undefined {
         if (commandTiming.handlersWaitForSend) {
@@ -447,7 +514,7 @@ export class MelviewMatterAccessory {
      * the writes ahead of it in the batch have been applied, so each one reads
      * the state the others leave behind (a setpoint sees the mode it lands in).
      */
-    private queueCommands(build: () => Command[] | undefined): Promise<void> {
+    private queueCommands(build: () => Command[] | undefined, kind?: PendingWrite['kind']): Promise<void> {
         // A real request makes every outstanding echo expectation stale: the
         // state it was recorded from is about to change. Without this, a quick
         // on-then-off would see the second change swallowed as an echo of the
@@ -461,7 +528,7 @@ export class MelviewMatterAccessory {
         }
         this.lastWriteAt = now;
         const task = new Promise<void>((resolve, reject) => {
-            this.pendingWrites.push({build, resolve, reject});
+            this.pendingWrites.push({build, resolve, reject, kind, at: now});
         }).finally(() => {
             this.pendingCommands--;
         });
@@ -485,6 +552,7 @@ export class MelviewMatterAccessory {
             }
             const writes = this.pendingWrites;
             this.pendingWrites = [];
+            this.logHeard();
             this.commandQueue = this.commandQueue.then(() => this.runBatch(writes));
         }, Math.max(0, due - Date.now()));
     }
@@ -495,12 +563,17 @@ export class MelviewMatterAccessory {
      * before sending: it only changes once MELView accepts the command.
      */
     private async runBatch(writes: PendingWrite[]): Promise<void> {
+        const homesFan = this.fanHomeAddedToTurnOn(writes);
+        if (homesFan.length > 0) {
+            this.platform.log.info('Home added a 100% fan to turning', this.device.room,
+                'on, as it does by itself - keeping the fan as it was ("ignoreTurnOnFullFan").');
+        }
         const saved = this.device.state ? structuredClone(this.device.state) : undefined;
         try {
             const commands: Command[] = [];
             try {
                 for (const write of writes) {
-                    const built = write.build() ?? [];
+                    const built = homesFan.includes(write) ? [] : write.build() ?? [];
                     built.forEach(command => command.apply());
                     commands.push(...built);
                 }
@@ -517,6 +590,24 @@ export class MelviewMatterAccessory {
             await this.pushAcState();
             writes.forEach(write => write.reject(error));
         }
+    }
+
+    /**
+     * The 100% fan writes in a batch that turns the unit on from off which Home
+     * added by itself (see TURN_ON_FAN_WINDOW_MS). Only when no fan mode was
+     * written with them, so a named speed asked for at the same time stands,
+     * and not with `ignoreTurnOnFullFan` set false, for a Home that stops it.
+     */
+    private fanHomeAddedToTurnOn(writes: PendingWrite[]): PendingWrite[] {
+        const turnOn = writes.find(write => write.kind === 'turnOn');
+        if (!this.ignoreTurnOnFullFan || !turnOn || this.device.state?.power !== 0) {
+            return [];
+        }
+        // Any other fan write in the batch is a request of its own, so leave it all be.
+        if (writes.some(write => write.kind === 'fan')) {
+            return [];
+        }
+        return writes.filter(write => write.kind === 'fullFan' && Math.abs(write.at - turnOn.at) <= TURN_ON_FAN_WINDOW_MS);
     }
 
     /**
@@ -673,8 +764,8 @@ export class MelviewMatterAccessory {
     }
 
     private applyFanPercent(percent: number): Promise<void> {
-        return this.command(new CommandFanCode(percentToFanCode(percent, this.device.capabilities),
-            this.device, this.platform));
+        const code = percentToFanCode(percent, this.device.capabilities);
+        return this.queueCommands(() => [new CommandFanCode(code, this.device, this.platform)], 'fan');
     }
 
     /**
@@ -693,6 +784,11 @@ export class MelviewMatterAccessory {
         // slider is to some other value.
         if (this.autoFan && this.state.setfan === 0 && percent === this.fanState().percentSetting) {
             return this.pushAcState();
+        }
+        if (percent === 100) {
+            const code = percentToFanCode(percent, this.device.capabilities);
+            // Marked, so a 100% Home adds to a turn-on can be told apart; see runBatch.
+            return this.queueCommands(() => [new CommandFanCode(code, this.device, this.platform)], 'fullFan');
         }
         return this.applyFanPercent(percent);
     }
@@ -715,7 +811,7 @@ export class MelviewMatterAccessory {
         }
         const code = fanModeToFanCode(fanMode, this.device.capabilities);
         if (code !== undefined) {
-            return this.command(new CommandFanCode(code, this.device, this.platform));
+            return this.queueCommands(() => [new CommandFanCode(code, this.device, this.platform)], 'fan');
         }
         if (fanMode === FanMode.Off || fanMode === FanMode.Auto || fanMode === FanMode.Smart) {
             return this.applyFanPercent(0);
@@ -850,7 +946,42 @@ export class MelviewMatterAccessory {
 
     /** Cumulative energy in Matter mWh, or null before any reading is known. */
     private energyMeasurement(): {energy: number} | null {
-        return this.energyKnown ? {energy: Math.round(cumulativeWh(this.energyLedger) * 1000)} : null;
+        return this.energyKnown ? {energy: Math.round(publishedWh(this.energyLedger) * 1000)} : null;
+    }
+
+    /** Whether the unit's meter is being read, so it already counts what MELView reports. */
+    private meterLive(): boolean {
+        return this.localState === 'ok' && Date.now() - this.meterReadAt < MelviewMatterAccessory.METER_LIVE_MS;
+    }
+
+    /**
+     * Let the unit's own meter carry the energy total. It waits for MELView's
+     * total (restored or first reported), so Home's figure carries on from it.
+     */
+    private async applyMeter(meterWh: number): Promise<void> {
+        const store = this.energyStore;
+        this.meterReadAt = Date.now();
+        if (!store || !this.energyKnown) {
+            return;
+        }
+        const before = this.energyLedger;
+        const next = applyMeterReading(before, meterWh, this.meterReadAt);
+        if (next === before) {
+            return;
+        }
+        this.energyLedger = next;
+        if (!before.meter) {
+            this.platform.log.info('Energy for', this.device.room, 'now follows the unit\'s own meter, so Home sees it within',
+                'minutes. MELView fills in while the unit cannot be read locally.');
+        } else if (next.meter!.totalWh === before.meter.totalWh && next.meter!.owedWh === before.meter.owedWh) {
+            // Nothing added or repaid: the reading was taken as a new start.
+            this.platform.log.warn('Energy meter for', this.device.room, 'went from', before.meter.meterWh, 'to',
+                meterWh, 'Wh, which is not real use - counting on from the new reading.');
+        }
+        store.save(next);
+        if (publishedWh(next) !== publishedWh(before)) {
+            await this.pushEnergyState();
+        }
     }
 
     /**
@@ -961,10 +1092,10 @@ export class MelviewMatterAccessory {
             .then(async report => {
                 const usage = parseHourlyUsage(report);
                 const wasKnown = this.energyKnown;
-                const before = cumulativeWh(this.energyLedger);
-                this.energyLedger = applyHourlyUsage(this.energyLedger, usage, now);
+                const before = publishedWh(this.energyLedger);
+                this.energyLedger = applyCloudTotal(applyHourlyUsage(this.energyLedger, usage, now), this.meterLive());
                 this.energyKnown = true;
-                const total = cumulativeWh(this.energyLedger);
+                const total = publishedWh(this.energyLedger);
                 if (!wasKnown) {
                     this.platform.log.info('Energy for', this.device.room + ':', usage.length, 'hourly readings,',
                         (total / 1000).toFixed(1), 'kWh total', report?.indicative === 1 ? '(estimated by MELView)' : '');
@@ -1069,6 +1200,7 @@ export class MelviewMatterAccessory {
                 this.localSucceeded();
                 if (reading.energyWh !== undefined) {
                     await this.pushActivePower(this.power.update(reading.energyWh, reading.power === 1, Date.now()));
+                    await this.applyMeter(reading.energyWh);
                 }
                 // A reading taken before a command may arrive after it.
                 if (revision !== this.commandRevision || !this.device.state) {

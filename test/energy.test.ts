@@ -4,7 +4,9 @@ import {mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {
+    applyCloudTotal,
     applyHourlyUsage,
+    applyMeterReading,
     cumulativeWh,
     emptyLedger,
     energyPollStartDate,
@@ -12,6 +14,7 @@ import {
     EnergyLedgerStore,
     hourKey,
     parseHourlyUsage,
+    publishedWh,
 } from '../src/energy';
 import {EnergyReport} from '../src/data';
 
@@ -119,4 +122,70 @@ test('the ledger store round-trips and ignores a missing file', () => {
     const ledger = {settledWh: 1200, hours: {'2026-09-14 13': 400}};
     store.save(ledger);
     assert.deepEqual(store.load(), ledger);
+});
+
+const MINUTE = 60_000;
+
+test('the meter carries on from MELView\'s total, and only its steps add while it is read', () => {
+    const t0 = 1_000_000_000;
+    let ledger = applyHourlyUsage(emptyLedger(), [{hour: '2026-12-17 09', wh: 5000}], new Date(2026, 11, 17, 10));
+    ledger = applyMeterReading(ledger, 1_000_000, t0);
+    assert.equal(publishedWh(ledger), 5000, 'Home\'s figure carries on');
+    ledger = applyMeterReading(ledger, 1_000_000, t0 + MINUTE);
+    ledger = applyMeterReading(ledger, 1_000_100, t0 + 6 * MINUTE);
+    assert.equal(publishedWh(ledger), 5100);
+    // MELView's report for the same use arrives later: the meter already has it.
+    ledger = applyCloudTotal(applyHourlyUsage(ledger, [{hour: '2026-12-17 10', wh: 100}], new Date(2026, 11, 17, 11)), true);
+    assert.equal(publishedWh(ledger), 5100);
+    assert.equal(cumulativeWh(ledger), 5100, 'MELView\'s own ledger still keeps its figures');
+});
+
+test('MELView carries the total while the meter cannot be read, and the meter does not count that twice', () => {
+    const t0 = 1_000_000_000;
+    let ledger = applyMeterReading({settledWh: 5000, hours: {}}, 1_000_000, t0);
+    ledger = applyCloudTotal({...ledger, settledWh: 5300}, false);
+    assert.equal(publishedWh(ledger), 5300, 'MELView\'s 300 Wh shows while the meter is out');
+    // Back: the meter's step covers the outage, 300 Wh of which Home already has.
+    ledger = applyMeterReading(ledger, 1_000_200, t0 + 60 * MINUTE);
+    assert.equal(publishedWh(ledger), 5300, 'nothing new yet');
+    assert.equal(ledger.meter!.owedWh, 100);
+    ledger = applyMeterReading(ledger, 1_000_500, t0 + 70 * MINUTE);
+    assert.equal(publishedWh(ledger), 5500);
+    assert.equal(ledger.meter!.owedWh, 0);
+});
+
+test('a meter that goes backwards or jumps impossibly is counted on from, adding nothing', () => {
+    const t0 = 1_000_000_000;
+    let ledger = applyMeterReading({settledWh: 5000, hours: {}}, 1_000_000, t0);
+    ledger = applyMeterReading(ledger, 400, t0 + MINUTE);
+    assert.equal(publishedWh(ledger), 5000, 'a replaced adaptor starts again from 0');
+    ledger = applyMeterReading(ledger, 500, t0 + 2 * MINUTE);
+    assert.equal(publishedWh(ledger), 5100, 'and its steps count');
+    ledger = applyMeterReading(ledger, 900_000, t0 + 3 * MINUTE);
+    assert.equal(publishedWh(ledger), 5100, '900 kWh in a minute is a bad reading');
+    ledger = applyMeterReading(ledger, 900_100, t0 + 4 * MINUTE);
+    assert.equal(publishedWh(ledger), 5200);
+});
+
+test('folding in MELView\'s hours keeps the meter\'s track', () => {
+    const ledger = applyMeterReading({settledWh: 5000, hours: {}}, 1_000_000, 1_000_000_000);
+    assert.deepEqual(applyHourlyUsage(ledger, [{hour: '2026-12-17 09', wh: 100}], new Date(2026, 11, 17, 10)).meter, ledger.meter);
+});
+
+test('one meter step covers a long outage or restart', () => {
+    const t0 = 1_000_000_000;
+    let ledger = applyMeterReading({settledWh: 5000, hours: {}}, 1_000_000, t0);
+    // Two days away, about 830 W on average.
+    ledger = applyMeterReading(ledger, 1_040_000, t0 + 48 * 60 * MINUTE);
+    assert.equal(publishedWh(ledger), 45_000);
+});
+
+test('the ledger store keeps the meter, and drops a damaged one', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'mitsubishi-energy-'));
+    const store = new EnergyLedgerStore(dir, 'unit-1');
+    const ledger = applyMeterReading({settledWh: 1200, hours: {}}, 1_000_000, 1_000_000_000);
+    store.save(ledger);
+    assert.deepEqual(store.load(), ledger);
+    store.save({...ledger, meter: {...ledger.meter!, totalWh: Number.NaN}});
+    assert.deepEqual(store.load(), {settledWh: 1200, hours: {}});
 });

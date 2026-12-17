@@ -597,3 +597,18 @@ test('auto fan shown at 20% coming back is not taken as a request for low', asyn
     await controller.buildAccessories()[0].handlers!.fanControl!.percentSettingChange!({percentSetting: 20});
     assert.deepEqual(calls, []);
 });
+
+test('Home is told the indoor unit\'s model and the adaptor\'s firmware, as a factory accessory would say', () => {
+    const unit = device();
+    unit.capabilities!.modelname = ' MSZ-AP71VG(D/KD)2 ';
+    unit.adaptorVersion = '43.00';
+    const accessory = new MelviewMatterAccessory(platform(async () => ({} as CommandResponse)), unit).buildAccessories()[0];
+    assert.equal(accessory.manufacturer, 'Mitsubishi Electric');
+    assert.equal(accessory.model, 'MSZ-AP71VG(D/KD)2');
+    assert.equal(accessory.firmwareRevision, '43.00');
+    assert.equal(accessory.serialNumber, 'unit-1');
+
+    const plain = new MelviewMatterAccessory(platform(async () => ({} as CommandResponse)), device()).buildAccessories()[0];
+    assert.equal(plain.model, 'MAC-568IF-E', 'without a model name, the adaptor');
+    assert.ok(!('firmwareRevision' in plain), 'no firmware rather than a made-up one');
+});

@@ -20,7 +20,36 @@ export interface HourlyUsage {
 export interface EnergyLedger {
     settledWh: number;
     hours: Record<string, number>;
+    /** Set once the unit's own meter carries the total; see applyMeterReading. */
+    meter?: MeterTrack;
 }
+
+/**
+ * The total Home is given once the unit's own energy meter is read (ECHONET
+ * Lite EPC 0x85, a lifetime count). It follows the meter, which is minutes
+ * behind the unit rather than MELView's hour, and MELView only carries it
+ * while the meter cannot be read.
+ */
+export interface MeterTrack {
+    /** What Home has been given, in Wh. It only ever grows. */
+    totalWh: number;
+    /** The meter reading totalWh accounts for. */
+    meterWh: number;
+    /** When that reading changed, in ms since the epoch. */
+    meterAt: number;
+    /** The ledger's own (MELView) total that totalWh accounts for. */
+    cloudWh: number;
+    /**
+     * Wh MELView added while the meter could not be read. The meter's next
+     * step covers that time too, so this much of it is not added again.
+     */
+    owedWh: number;
+}
+
+/** More than any unit could draw, to tell a bad meter reading from real use. */
+export const METER_MAX_W = 10_000;
+/** Allowance on top, so a step just after a reading is never doubted. */
+const METER_SLACK_WH = 500;
 
 /** Hours kept revisable - comfortably wider than the 48-row window we request. */
 export const LEDGER_RETAIN_HOURS = 72;
@@ -96,12 +125,86 @@ export function applyHourlyUsage(
             delete hours[hour];
         }
     }
-    return {settledWh, hours};
+    // Keep the rest (the meter's track) as it was.
+    return {...ledger, settledWh, hours};
 }
 
-/** Total Wh the ledger has seen. */
+/** Total Wh MELView's hourly reports add up to. */
 export function cumulativeWh(ledger: EnergyLedger): number {
     return Object.values(ledger.hours).reduce((sum, wh) => sum + wh, ledger.settledWh);
+}
+
+/** The total to give Home: the meter's once it is tracked, MELView's until then. */
+export function publishedWh(ledger: EnergyLedger): number {
+    return ledger.meter ? ledger.meter.totalWh : cumulativeWh(ledger);
+}
+
+/**
+ * Account for a reading of the unit's meter. The first one starts tracking
+ * from the total Home already has, so its figure carries on. After that the
+ * total grows by the meter's steps, less whatever MELView already added for
+ * the time the meter could not be read. The meter is a lifetime count, so a
+ * step taken after a restart or an outage covers that whole time.
+ *
+ * A reading that went backwards (a reset or replaced adaptor), or that would
+ * mean drawing more than METER_MAX_W since the last one, becomes the new
+ * starting point and adds nothing.
+ */
+export function applyMeterReading(ledger: EnergyLedger, meterWh: number, now: number): EnergyLedger {
+    const meter = ledger.meter;
+    if (!meter) {
+        const totalWh = publishedWh(ledger);
+        return {...ledger, meter: {totalWh, meterWh, meterAt: now, cloudWh: cumulativeWh(ledger), owedWh: 0}};
+    }
+    const stepWh = meterWh - meter.meterWh;
+    if (stepWh === 0) {
+        return ledger;
+    }
+    const plausibleWh = Math.max(0, now - meter.meterAt) / 3_600_000 * METER_MAX_W + METER_SLACK_WH;
+    if (stepWh < 0 || stepWh > plausibleWh) {
+        return {...ledger, meter: {...meter, meterWh, meterAt: now}};
+    }
+    const repaidWh = Math.min(stepWh, meter.owedWh);
+    return {...ledger, meter: {
+        ...meter,
+        totalWh: meter.totalWh + stepWh - repaidWh,
+        meterWh,
+        meterAt: now,
+        owedWh: meter.owedWh - repaidWh,
+    }};
+}
+
+/**
+ * Account for MELView's figures after its ledger was updated. While the meter
+ * is being read it has already counted them, so they are only noted. While it
+ * is not, they carry the total, and are owed back from the meter's next step.
+ */
+export function applyCloudTotal(ledger: EnergyLedger, meterLive: boolean): EnergyLedger {
+    const meter = ledger.meter;
+    if (!meter) {
+        return ledger;
+    }
+    const cloudWh = cumulativeWh(ledger);
+    if (cloudWh === meter.cloudWh) {
+        return ledger;
+    }
+    const newWh = Math.max(0, cloudWh - meter.cloudWh);
+    if (meterLive || newWh === 0) {
+        return {...ledger, meter: {...meter, cloudWh}};
+    }
+    return {...ledger, meter: {
+        ...meter,
+        totalWh: meter.totalWh + newWh,
+        cloudWh,
+        owedWh: meter.owedWh + newWh,
+    }};
+}
+
+function isMeterTrack(value: unknown): value is MeterTrack {
+    const meter = value as Partial<MeterTrack> | undefined;
+    return typeof meter === 'object' && meter !== null &&
+        [meter.totalWh, meter.meterWh, meter.meterAt, meter.cloudWh, meter.owedWh]
+            .every(n => typeof n === 'number' && Number.isFinite(n) && n >= 0);
 }
 
 /** Persists one unit's ledger as JSON so the cumulative total survives restarts. */
@@ -116,7 +219,7 @@ export class EnergyLedgerStore {
         try {
             const data = JSON.parse(readFileSync(this.file, 'utf8')) as Partial<EnergyLedger>;
             if (Number.isFinite(data.settledWh) && data.hours && typeof data.hours === 'object') {
-                return {settledWh: data.settledWh!, hours: data.hours};
+                return {settledWh: data.settledWh!, hours: data.hours, ...(isMeterTrack(data.meter) ? {meter: data.meter} : {})};
             }
         } catch {
             // Missing or unreadable - start a fresh ledger.

@@ -187,6 +187,11 @@ export class MelviewMitsubishiHomebridgePlatform implements DynamicPlatformPlugi
           try {
             device.capabilities = await this.melviewService!.capabilities(device.unitid);
             device.state = await this.melviewService!.getStatus(device.unitid);
+            // Only for Home's accessory details, so it must not hold a unit back.
+            device.adaptorVersion = await this.melviewService!.adaptorVersion(device.unitid).catch(e => {
+              this.log.debug('No adaptor firmware for', device.room, 'from MELView:', e instanceof Error ? e.message : String(e));
+              return undefined;
+            });
             // The fan ladder depends on the stage count; status carries it when
             // capabilities omit it, which beats defaulting to a five-stage unit.
             if (!Number.isFinite(device.capabilities.fanstage) && Number.isFinite(device.state.fanstage)) {

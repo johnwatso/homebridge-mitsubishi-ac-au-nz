@@ -10,7 +10,7 @@ This plugin is a modernized fork of [`aurc/melview-mitsubishi-au-nz`](https://gi
 | Accessory | Single thermostat-style HAP accessory | Matter `RoomAirConditioner` (+ optional outdoor sensor) |
 | Homebridge / Node | Unspecified | Homebridge `2.5+`, Node `22`/`24` |
 | Modes | Auto / heat / cool / experimental dry | Heat / cool / experimental dry, matched to each unit's capabilities, with Heating, Cooling or Idle shown. Auto is off by default, because Apple Home sends a choice of Auto on an air conditioner as Cool; a unit in auto shows as heating or cooling |
-| Fan speed | Controllable | Matter FanControl, with steps matched to the unit's real fan stages, Low/Medium/High, and auto fan where supported |
+| Fan speed | Controllable | Matter FanControl, with steps matched to the unit's real fan stages, Low/Medium/High, and auto fan where supported; turning on from Home keeps the fan as it was, though Home sends 100% with every turn-on |
 | Swing | "Coming soon" | Not exposed (Homebridge's Matter wrapper has no swing handler) |
 | Dry mode | Experimental, no fan control | Optional, mapped to Matter `SystemMode.Dry` (best-effort) |
 | Outdoor temperature | — | Optional separate Matter temperature-sensor tile, placeholder readings hidden |
@@ -57,4 +57,4 @@ Runtime behaviours this fork adds on top of the original:
 
 ## Energy reporting
 - **Cumulative usage** — supported units publish MELView's hourly `energyreport.aspx` data through the Matter Electrical Energy Measurement cluster. The persisted total never decreases and can be disabled in config. See [energy-reporting.md](energy-reporting.md).
-- **Live power** — units under ECHONET Lite control also publish their draw, averaged from the unit's own energy meter, through Electrical Power Measurement.
+- **From the unit's own meter** — under ECHONET Lite control, the total follows the unit's energy meter, minutes behind it instead of an hour, and live power is averaged from the same meter through Electrical Power Measurement.

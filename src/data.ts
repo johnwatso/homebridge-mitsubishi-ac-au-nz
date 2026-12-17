@@ -11,6 +11,8 @@ export interface Unit {
     schedule1: number;
     capabilities?: Capabilities;
     state?: State;
+    /** The Wi-Fi adaptor's firmware, from MELView's unit page, when it gave one. */
+    adaptorVersion?: string;
 }
 
 export interface Building {
@@ -49,6 +51,8 @@ export interface Account {
 export interface Capabilities {
     id: string;
     unitname: string;
+    /** The indoor unit's model, e.g. "MSZ-AP71VG(D/KD)2", as set in the Wi-Fi Control app. */
+    modelname?: string;
     unittype: string;
     fault: string;
     userunits: number;
