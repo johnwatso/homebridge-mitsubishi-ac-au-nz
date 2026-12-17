@@ -2,7 +2,7 @@
   "pluginAlias": "MitsubishiAUNZ",
   "pluginType": "platform",
   "singular": true,
-  "headerDisplay": "Enter your Mitsubishi **Wi-Fi Control** app credentials to discover your units. This plugin publishes **Matter** accessories, so you must enable a `matter` block on the Homebridge bridge (or this plugin's child bridge) and pair the Matter bridge into Apple Home. See the README.",
+  "headerDisplay": "Enter your Mitsubishi **Wi-Fi Control** app credentials to discover your units. This plugin publishes **Matter** accessories, so you must enable a `matter` block on the Homebridge bridge (or this plugin's child bridge) and pair the Matter bridge into Apple Home. See the README for setup, including instant local control over ECHONET Lite.",
   "schema": {
     "type": "object",
     "properties": {
@@ -48,7 +48,7 @@
         "default": 10,
         "minimum": 5,
         "maximum": 120,
-        "description": "How often each unit refreshes its state from MELView. Commands update instantly, so this only catches changes made outside Home (e.g. the wall remote). Higher values are gentler on the MELView API."
+        "description": "How often each unit refreshes its state from MELView. Commands update instantly, so this only catches changes made outside Home (e.g. the wall remote). While a unit answers over ECHONET Lite, it is read locally every 5 seconds and MELView only once a minute. Higher values are gentler on the MELView API."
       },
       "echonet": {
         "title": "Local Control (ECHONET Lite)",
@@ -60,7 +60,7 @@
         "title": "Report Energy Usage",
         "type": "boolean",
         "default": true,
-        "description": "On units with MELView Energy Monitoring, report cumulative energy use to Apple Home over Matter (iOS 27+ Energy view). MELView only publishes hourly usage, so the total can lag by up to an hour. With local control, live power comes from the unit's own meter too: an average, as the meter counts in 0.1 kWh steps, so it updates every few minutes."
+        "description": "On units with Energy Monitoring in the Wi-Fi Control app, report energy use and live power to Apple Home over Matter (iOS 27+ Energy view). With local control both come from the unit's own meter, which counts in 0.1 kWh steps, so they update every few minutes. Without it, usage comes from MELView's hourly report and can lag by up to an hour, with no live power."
       }
     }
   }

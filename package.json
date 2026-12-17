@@ -2,7 +2,7 @@
   "displayName": "Mitsubishi AC AU/NZ",
   "name": "homebridge-mitsubishi-ac-au-nz",
   "version": "1.8.0",
-  "description": "Control your Mitsubishi Aircon units with Homebridge and Apple HomeKit",
+  "description": "Mitsubishi Electric Wi-Fi Control heat pumps in Apple Home as native Matter air conditioners, with instant local control over ECHONET Lite and energy reporting",
   "license": "Apache-2.0",
   "funding": {
     "type": "paypal",

@@ -5,6 +5,21 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Changed
+- **A new README and docs, one topic per page.** The README is now a front
+  page: what you get, what you need, a four-step start, and an index. The old
+  setup guide is split into [Set it up](docs/setup.md) (requirements to adding
+  it in Home, including which of the two entries to pick and local control
+  across VLANs), [Settings](docs/settings.md) (every option, with Auto mode,
+  energy, the outdoor sensor and the turn-on fan explained),
+  [Troubleshooting](docs/troubleshooting.md) (what to expect from Apple Home,
+  reading the log, common problems), [How it works](docs/how-it-works.md) and
+  [Development](docs/development.md). The setup guide keeps its
+  "Migrating from the HAP version" section where older links expect it.
+- **Up-to-date descriptions** for the package on npm (it said "Apple
+  HomeKit") and for the `energy` and `pollInterval` settings, which predated
+  energy from the unit's meter and local reads.
+
 ## [1.8.0] - 2026-12-17
 
 Turning the heat pump on from Home no longer runs the fan at full speed, and
