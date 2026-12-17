@@ -5,6 +5,43 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-17
+
+Turning the heat pump on from Home no longer runs the fan at full speed, and
+the Energy view keeps up with the unit, within minutes instead of an hour.
+
+### Added
+- **Energy use within minutes, from the unit's own meter.** Under local control
+  the energy total Home is given now follows the unit's lifetime meter, read
+  every 5 seconds, so the Energy view moves a few minutes after the unit uses
+  it rather than an hour later through MELView. It carries on from the total
+  Home already had. While the unit cannot be read locally, MELView's hourly
+  report carries the total, and the meter does not count that time twice when
+  it is back. A meter that goes backwards or jumps impossibly is counted on
+  from, adding nothing.
+- **Accessory details like a factory accessory.** Home's accessory settings
+  show the indoor unit's model (for example `MSZ-AP71VG(D/KD)2`, as set in the
+  Wi-Fi Control app) instead of the Wi-Fi adaptor's, and the adaptor's firmware
+  version, read once at startup from the app's Edit unit page. On an accessory
+  Home already has, the firmware shows from the second restart after updating:
+  Homebridge builds a restored accessory from its cache, which only learns the
+  firmware on the first.
+- **What Home asked for, in the log.** Each change from Home is logged as it
+  arrived, for example `Home asked Heat Pump for on, fan 100% (+26 ms).`,
+  above the line that says what was sent to the unit, so the two can be
+  compared when the unit does something unexpected.
+
+### Fixed
+- **Turning the unit on from Home no longer runs the fan at full speed.**
+  Apple Home follows a turn-on with a fan speed of 100% of its own, about 26 ms
+  later, whatever the fan was set to (captured live). The plugin sent it, so
+  every turn-on from Home put the fan at its top speed. A 100% that arrives
+  within half a second of turning the unit on from off is now left out, and the
+  fan stays as it was, auto or a set speed. A speed picked in Home while the
+  unit runs, a different speed, or a named fan mode with the turn-on is still
+  sent. The `ignoreTurnOnFullFan` setting (on by default) turns this off, for
+  a Home update that stops sending it.
+
 ## [1.7.0] - 2026-12-17
 
 The first stable release since 1.4.0. Coming from 1.4.x, this is the move from
@@ -384,6 +421,8 @@ Not published to npm. See the
 and [what changed vs the original](docs/modernization.md) for the fork's
 Homebridge 2.0 modernisation and the HAP→Matter migration.
 
+[Unreleased]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.8.0
 [1.7.0]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.7.0
 [1.6.0]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.6.0
 [1.5.4]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.5.4
