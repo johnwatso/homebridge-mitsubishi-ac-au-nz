@@ -5,6 +5,11 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-18
+
+The log names units the way Home does and says less, more usefully, and
+setpoints can be kept to whole degrees so every change stays local.
+
 ### Added
 - **Whole-degree setpoints, to keep every change local.** ECHONET Lite has
   whole degrees only, so a half-degree setpoint has to go through MELView and
@@ -446,7 +451,8 @@ Not published to npm. See the
 and [what changed vs the original](docs/modernization.md) for the fork's
 Homebridge 2.0 modernisation and the HAP→Matter migration.
 
-[Unreleased]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/compare/v1.8.1...HEAD
+[1.8.1]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.8.1
 [1.8.0]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.8.0
 [1.7.0]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.7.0
 [1.6.0]: https://github.com/johnwatso/homebridge-mitsubishi-ac-au-nz/releases/tag/v1.6.0
