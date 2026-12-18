@@ -177,6 +177,8 @@ export class MelviewService {
     private loginInFlight?: Promise<Account>;
     /** Unit ID -> when the LAN fast path may be attempted again. */
     private localFastPathRetryAt = new Map<string, number>();
+    /** Unit ID -> the name Home shows, so the log names units the way Home does. */
+    public readonly unitNames = new Map<string, string>();
 
     constructor(
         public readonly log: Logger,
@@ -317,7 +319,7 @@ export class MelviewService {
       if (tryFastPath && rBody.lc && rBody.lc.length > 0) {
         const outcome = await this.dispatchLocalCommand(command, rBody.lc);
         if (outcome === 'delivered') {
-          this.log.info('Unit', unitID, 'applied', allComms, 'over the LAN.');
+          this.log.info(this.unitLabel(unitID, true), 'applied', allComms, 'over the LAN.');
           return rBody;
         }
         // Stop paying for a fast path this unit will not serve. A refusal is
@@ -325,12 +327,12 @@ export class MelviewService {
         // again every quarter of an hour.
         if (outcome === 'refused') {
           this.localFastPathRetryAt.set(unitID, Number.POSITIVE_INFINITY);
-          this.log.warn('Unit', unitID, 'refuses local commands, so they will go through MELView',
+          this.log.warn(this.unitLabel(unitID, true), 'refuses local commands, so they will go through MELView',
             'from now on, which is slower. A unit on a different subnet from Homebridge',
             'commonly refuses them.');
         } else {
           this.localFastPathRetryAt.set(unitID, Date.now() + LOCAL_FASTPATH_COOLDOWN_MS);
-          this.log.warn('Could not reach unit', unitID,
+          this.log.warn('Could not reach', this.unitLabel(unitID),
             'over the LAN - leaving this command to MELView, which is slower.',
             `The local fast path pauses for ${Math.round(LOCAL_FASTPATH_COOLDOWN_MS / 60000)} minutes.`);
         }
@@ -350,8 +352,13 @@ export class MelviewService {
      * in the log that a change went through, and the route explains why a
      * cloud-delivered change is not instant.
      */
+    private unitLabel(unitID: string, startsSentence = false): string {
+      const name = this.unitNames.get(unitID);
+      return name ?? `${startsSentence ? 'Unit' : 'unit'} ${unitID}`;
+    }
+
     private logCloudAccepted(unitID: string, commands: string): void {
-      this.log.info('MELView accepted', commands, 'for unit', unitID,
+      this.log.info('MELView accepted', commands, 'for', this.unitLabel(unitID),
         '- the unit applies it on its next poll, which is not instant.');
     }
 
@@ -502,7 +509,7 @@ export class MelviewService {
         // the endpoint and declines to serve it. Observed on a MAC-568IF-E,
         // which answers 403 on /smart while unknown paths get a plain 404.
         if (response.status === 401 || response.status === 403) {
-          this.log.warn('Unit', command.getUnitID(), 'refused the local command at', url,
+          this.log.warn(this.unitLabel(command.getUnitID(), true), 'refused the local command at', url,
             `- HTTP ${response.status} ${response.statusText}${body ? `: ${excerpt(body)}` : ''}.`);
           return 'refused';
         }
@@ -515,14 +522,14 @@ export class MelviewService {
         // The status line is already proof the unit took the command, so a reply
         // we cannot finish reading is not a failure.
         if (truncated) {
-          this.log.debug('Unit', command.getUnitID(), 'cut the LAN reply short:', truncated,
+          this.log.debug(this.unitLabel(command.getUnitID(), true), 'cut the LAN reply short:', truncated,
             '- it had sent:', excerpt(body) || '(nothing)');
         } else {
           this.log.debug('Successfully processed local request:', body);
         }
         return 'delivered';
       } catch (e) {
-        this.log.warn('Unable to access unit', command.getUnitID(),
+        this.log.warn('Unable to access', this.unitLabel(command.getUnitID()),
           'via direct LAN interface:', describeRequestFailure(e));
         return 'unreachable';
       }

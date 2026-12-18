@@ -30,6 +30,12 @@
         "default": true,
         "description": "Apple Home sends a fan speed of 100% with every turn-on, whatever the fan was set to, which runs the unit at top speed. On by default: the fan stays as it was. Turn this off if a future Home update stops doing it."
       },
+      "halfDegrees": {
+        "title": "Half-Degree Setpoints",
+        "type": "boolean",
+        "default": true,
+        "description": "Keep half-degree setpoints on units that take them. Local control (ECHONET Lite) has whole degrees only, so a half-degree setpoint goes through MELView and waits for the unit's next check-in (about 30 s). Turn this off to round every setpoint to the nearest whole degree, so it applies at once over ECHONET Lite."
+      },
       "dry": {
         "title": "Enable Dry Mode (experimental)",
         "type": "boolean",
