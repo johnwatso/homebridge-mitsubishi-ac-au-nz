@@ -5,6 +5,31 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Added
+- **Whole-degree setpoints, to keep every change local.** ECHONET Lite has
+  whole degrees only, so a half-degree setpoint has to go through MELView and
+  waits for the unit's next check-in. With `"halfDegrees": false`, setpoints
+  round to the nearest whole degree (21.5° becomes 22°) and apply at once over
+  ECHONET Lite. On by default, as before.
+
+### Changed
+- **The log names units the way Home does.** A unit with no room name in
+  MELView was logged by its Wi-Fi adaptor's MAC address, while Home showed it
+  as Heat Pump. Every line now uses the name Home shows, MELView's own messages
+  included, which said `unit 277082`.
+- **One startup line per unit.** The `ENERGY Capability: … [REPORTING TO HOME]`
+  and `Local control: …` lines are one, which also gives the unit ID and
+  MELView room once and whether setpoints keep half degrees. The building line
+  reads `Found MELView building "Building" [96831] with 1 unit.`
+- **A half degree sent through MELView says why.** While the unit answers
+  locally, a slow setpoint looked like local control failing; the log now says
+  ECHONET Lite takes whole degrees only, and names `halfDegrees`.
+- **Home's 100% turn-on fan is explained once.** It comes with every turn-on
+  from Home, so the line saying it was left out is logged once, then at debug
+  level.
+- **MELView failing while the unit answers locally is a warning.** Control and
+  readings carry on over ECHONET Lite, so it is no longer logged as an error.
+
 ## [1.8.0] - 2026-12-17
 
 Turning the heat pump on from Home no longer runs the fan at full speed, and

@@ -190,12 +190,17 @@ function accessoryName(device: Unit): string {
 export class MelviewMatterAccessory {
     public readonly acUuid: string;
     public readonly outdoorUuid?: string;
-    private readonly displayName: string;
+    /** The name Home shows, which the log uses too: MELView's room may be a MAC. */
+    readonly displayName: string;
     private readonly modeSupport: ModeSupport;
     /** The thermostat carries Matter's AutoMode feature (Homebridge 2.5+), for units that can run in auto. */
     private readonly autoMode: boolean;
     /** Leave out the 100% fan Home adds to a turn-on (`ignoreTurnOnFullFan`, on unless set false). */
     private readonly ignoreTurnOnFullFan: boolean;
+    /** Setpoints keep half degrees: the unit takes them and `halfDegrees` is not set false. */
+    private readonly halfDegrees: boolean;
+    /** The turn-on fan has been explained at info once; later ones go to debug. */
+    private turnOnFanExplained = false;
     /** The fan cluster carries Matter's Auto feature (Homebridge 2.5+), for units with auto fan. */
     private readonly autoFan: boolean;
     private lastFaultKey?: string;
@@ -266,16 +271,18 @@ export class MelviewMatterAccessory {
         if (this.exposesOutdoor()) {
             this.outdoorUuid = this.matter.uuid.generate(device.unitid + '-outdoor');
         }
+        this.halfDegrees = device.capabilities?.halfdeg === 1 && platform.config.halfDegrees !== false;
+        let energy = 'no energy monitoring';
         if (device.capabilities?.hasenergy === 1) {
             if (platform.config.energy === false) {
-                this.platform.log.info('ENERGY Capability:', device.room, '[REPORTED BY UNIT - disabled in config]');
+                energy = 'energy off in config';
             } else {
                 this.energyStore = new EnergyLedgerStore(
                     path.join(platform.api.user.storagePath(), 'mitsubishi-ac-au-nz'), device.unitid);
                 const restored = this.energyStore.load();
                 this.energyLedger = restored ?? emptyLedger();
                 this.energyKnown = restored !== undefined;
-                this.platform.log.info('ENERGY Capability:', device.room, '[REPORTING TO HOME]');
+                energy = 'energy reported to Home';
             }
         }
         // Say up front where local control will aim, and with what. When a unit
@@ -287,11 +294,19 @@ export class MelviewMatterAccessory {
             this.localAddress = localip;
         }
         this.livePower = this.localAddress !== undefined && platform.config.energy !== false;
-        this.platform.log.info('Local control:', device.room,
-            !localip ? '[ no local address reported - MELView only ]' :
-                this.localAddress ? `[ ECHONET Lite to ${adaptor} at ${localip} ]` :
-                    `[ ${adaptor} at ${localip} - ${platform.echonet ? 'no ECHONET Lite on this adaptor' :
-                        'ECHONET Lite is off'}, MELView only ]`);
+        const local = !localip ? 'no local address reported, so MELView only' :
+            this.localAddress ? `local control over ECHONET Lite to ${adaptor} at ${localip}` :
+                `${adaptor} at ${localip}, ${platform.echonet ? 'which has no ECHONET Lite' : 'ECHONET Lite off in config'}` +
+                ', so MELView only';
+        // Once, the identities the rest of the log does not repeat: the unit ID
+        // MELView's own messages use, and MELView's room when Home shows another name.
+        const room = device.room?.trim();
+        const known = room && room !== this.displayName ? `unit ${device.unitid}, "${room}" in MELView` :
+            `unit ${device.unitid}`;
+        const setpoints = this.halfDegrees ? 'half-degree setpoints' :
+            device.capabilities?.halfdeg === 1 ? 'whole-degree setpoints (halfDegrees off in config)' :
+                'whole-degree setpoints';
+        this.platform.log.info(`${this.displayName} (${known}): ${local}; ${energy}; ${setpoints}.`);
     }
 
     private get matter() {
@@ -460,7 +475,7 @@ export class MelviewMatterAccessory {
         }
         delete this.lastPushed[attribute];
         this.platform.log.debug('Ignoring echoed', attribute, '=', String(value),
-            'for', this.device.room, '- this plugin pushed it.');
+            'for', this.displayName, '- this plugin pushed it.');
         return true;
     }
 
@@ -491,7 +506,7 @@ export class MelviewMatterAccessory {
             return;
         }
         const start = heard[0].at;
-        this.platform.log.info('Home asked', this.device.room, 'for',
+        this.platform.log.info('Home asked', this.displayName, 'for',
             heard.map((entry, i) => i === 0 ? entry.what : `${entry.what} (+${entry.at - start} ms)`).join(', ') + '.');
     }
 
@@ -565,8 +580,12 @@ export class MelviewMatterAccessory {
     private async runBatch(writes: PendingWrite[]): Promise<void> {
         const homesFan = this.fanHomeAddedToTurnOn(writes);
         if (homesFan.length > 0) {
-            this.platform.log.info('Home added a 100% fan to turning', this.device.room,
-                'on, as it does by itself - keeping the fan as it was ("ignoreTurnOnFullFan").');
+            // Home does this on every turn-on, so saying why once is enough.
+            const explained = this.turnOnFanExplained;
+            this.turnOnFanExplained = true;
+            this.platform.log[explained ? 'debug' : 'info']('Home added a 100% fan to turning', this.displayName,
+                'on, as it does by itself - keeping the fan as it was ("ignoreTurnOnFullFan").' +
+                (explained ? '' : ' Later ones are logged at debug level.'));
         }
         const saved = this.device.state ? structuredClone(this.device.state) : undefined;
         try {
@@ -585,7 +604,7 @@ export class MelviewMatterAccessory {
             await this.executeCommand(mergeCommands(commands));
             writes.forEach(write => write.resolve());
         } catch (error) {
-            this.platform.log.warn('Could not change', this.device.room, '-', String(error instanceof Error ? error.message : error),
+            this.platform.log.warn('Could not change', this.displayName, '-', String(error instanceof Error ? error.message : error),
                 '- Home is shown the unit\'s real state again.');
             await this.pushAcState();
             writes.forEach(write => write.reject(error));
@@ -625,6 +644,14 @@ export class MelviewMatterAccessory {
         const {sentLocally, remaining} = await this.sendLocally(commands);
         const [first, ...rest] = remaining;
         if (first) {
+            const halfDegree = remaining.map(command => parseCommand(command))
+                .find(parsed => parsed?.[0] === 'TS' && !Number.isInteger(parsed[1]));
+            if (halfDegree && this.localState === 'ok') {
+                // Otherwise a slow setpoint looks like local control failing.
+                this.platform.log.info(`ECHONET Lite takes whole degrees only, so ${halfDegree[1]}° for`,
+                    this.displayName, 'goes through MELView. Set "halfDegrees": false to round setpoints and keep',
+                    'them local.');
+            }
             const service = this.platform.melviewService;
             // While the unit answers locally, MELView's own LAN shortcut has
             // nothing to add.
@@ -672,7 +699,7 @@ export class MelviewMatterAccessory {
             refused = await client.set(address, local.map(entry => entry.property));
         } catch (e) {
             this.localFailed(e);
-            this.platform.log.warn('Could not reach', this.device.room, 'over ECHONET Lite -',
+            this.platform.log.warn('Could not reach', this.displayName, 'over ECHONET Lite -',
                 e instanceof Error ? e.message : String(e), '- sending through MELView instead, which is slower.');
             return {sentLocally: [], remaining: commands};
         }
@@ -688,10 +715,10 @@ export class MelviewMatterAccessory {
         }
         if (taken.length > 0) {
             this.platform.log.info('Applied', taken.map(command => command.execute()).join(','),
-                'to', this.device.room, 'directly over ECHONET Lite.');
+                'to', this.displayName, 'directly over ECHONET Lite.');
         }
         if (declined.length > 0) {
-            this.platform.log.info(this.device.room, 'refused', declined.map(command => command.execute()).join(','),
+            this.platform.log.info(this.displayName, 'refused', declined.map(command => command.execute()).join(','),
                 'over ECHONET Lite - sending through MELView instead.');
         }
         return {sentLocally: taken, remaining: [...remaining, ...declined]};
@@ -709,7 +736,7 @@ export class MelviewMatterAccessory {
     private applySystemMode(systemMode: number): Promise<void> {
         const target = systemModeToCommand(systemMode, this.modeSupport);
         if (!target) {
-            this.platform.log.warn('Ignoring mode', systemMode, 'for', this.device.room,
+            this.platform.log.warn('Ignoring mode', systemMode, 'for', this.displayName,
                 '- the unit does not report support for it.');
             // Push the real state back so Home doesn't sit on the rejected mode.
             return this.pushAcState();
@@ -753,7 +780,7 @@ export class MelviewMatterAccessory {
     private clampSetpoint(requested: number, written: WorkMode): number {
         const limits = this.setpointLimits();
         const running = this.state.setmode;
-        const step = this.device.capabilities?.halfdeg === 1 ? 0.5 : 1;
+        const step = this.halfDegrees ? 0.5 : 1;
         const rounded = Math.round(requested / step) * step;
         if (running === WorkMode.AUTO) {
             // Auto has its own range on MELView, falling back to the cooling one.
@@ -816,7 +843,7 @@ export class MelviewMatterAccessory {
         if (fanMode === FanMode.Off || fanMode === FanMode.Auto || fanMode === FanMode.Smart) {
             return this.applyFanPercent(0);
         }
-        this.platform.log.warn('Ignoring fan mode', fanMode, 'for', this.device.room, '- it is not one Matter defines.');
+        this.platform.log.warn('Ignoring fan mode', fanMode, 'for', this.displayName, '- it is not one Matter defines.');
         return this.pushAcState();
     }
 
@@ -838,7 +865,7 @@ export class MelviewMatterAccessory {
             await this.matter.updateAccessoryState(this.acUuid, 'thermostat', thermostat);
             await this.matter.updateAccessoryState(this.acUuid, 'fanControl', fanControl);
         } catch (e) {
-            this.platform.log.debug('Failed to push Matter state for', this.device.room, String(e));
+            this.platform.log.debug('Failed to push Matter state for', this.displayName, String(e));
         }
     }
 
@@ -847,7 +874,7 @@ export class MelviewMatterAccessory {
             await this.matter.updateAccessoryState(this.acUuid, 'electricalEnergyMeasurement',
                 {cumulativeEnergyImported: this.energyMeasurement()});
         } catch (e) {
-            this.platform.log.debug('Failed to push energy for', this.device.room, String(e));
+            this.platform.log.debug('Failed to push energy for', this.displayName, String(e));
         }
     }
 
@@ -861,7 +888,7 @@ export class MelviewMatterAccessory {
         try {
             await this.matter.updateAccessoryState(this.acUuid, 'electricalPowerMeasurement', {activePower: milliwatts});
         } catch (e) {
-            this.platform.log.debug('Failed to push power for', this.device.room, String(e));
+            this.platform.log.debug('Failed to push power for', this.displayName, String(e));
         }
     }
 
@@ -880,9 +907,9 @@ export class MelviewMatterAccessory {
         }
         if (this.reachable !== undefined || !reachable) {
             if (reachable) {
-                this.platform.log.info(this.device.room, 'can be reached again.');
+                this.platform.log.info(this.displayName, 'can be reached again.');
             } else {
-                this.platform.log.warn(this.device.room, 'cannot be reached', this.localAddress ?
+                this.platform.log.warn(this.displayName, 'cannot be reached', this.localAddress ?
                     'over ECHONET Lite or MELView' : 'through MELView', '- Home shows it as not responding.');
             }
         }
@@ -891,7 +918,7 @@ export class MelviewMatterAccessory {
             try {
                 await this.matter.updateAccessoryState(uuid, 'bridgedDeviceBasicInformation', {reachable});
             } catch (e) {
-                this.platform.log.debug('Failed to push reachability for', this.device.room, String(e));
+                this.platform.log.debug('Failed to push reachability for', this.displayName, String(e));
             }
         }
     }
@@ -904,7 +931,7 @@ export class MelviewMatterAccessory {
             await this.matter.updateAccessoryState(this.outdoorUuid, 'temperatureMeasurement',
                 {measuredValue: this.outdoorCentiDegrees()});
         } catch (e) {
-            this.platform.log.debug('Failed to push outdoor temperature for', this.device.room, String(e));
+            this.platform.log.debug('Failed to push outdoor temperature for', this.displayName, String(e));
         }
     }
 
@@ -971,11 +998,11 @@ export class MelviewMatterAccessory {
         }
         this.energyLedger = next;
         if (!before.meter) {
-            this.platform.log.info('Energy for', this.device.room, 'now follows the unit\'s own meter, so Home sees it within',
+            this.platform.log.info('Energy for', this.displayName, 'now follows the unit\'s own meter, so Home sees it within',
                 'minutes. MELView fills in while the unit cannot be read locally.');
         } else if (next.meter!.totalWh === before.meter.totalWh && next.meter!.owedWh === before.meter.owedWh) {
             // Nothing added or repaid: the reading was taken as a new start.
-            this.platform.log.warn('Energy meter for', this.device.room, 'went from', before.meter.meterWh, 'to',
+            this.platform.log.warn('Energy meter for', this.displayName, 'went from', before.meter.meterWh, 'to',
                 meterWh, 'Wh, which is not real use - counting on from the new reading.');
         }
         store.save(next);
@@ -1097,7 +1124,7 @@ export class MelviewMatterAccessory {
                 this.energyKnown = true;
                 const total = publishedWh(this.energyLedger);
                 if (!wasKnown) {
-                    this.platform.log.info('Energy for', this.device.room + ':', usage.length, 'hourly readings,',
+                    this.platform.log.info('Energy for', this.displayName + ':', usage.length, 'hourly readings,',
                         (total / 1000).toFixed(1), 'kWh total', report?.indicative === 1 ? '(estimated by MELView)' : '');
                 }
                 store.save(this.energyLedger);
@@ -1106,7 +1133,7 @@ export class MelviewMatterAccessory {
                 }
             })
             .catch(e => {
-                this.platform.log.debug('Unable to refresh energy for', this.device.room, 'from MELView:',
+                this.platform.log.debug('Unable to refresh energy for', this.displayName, 'from MELView:',
                     e instanceof Error ? e.message : String(e));
             });
     }
@@ -1131,7 +1158,7 @@ export class MelviewMatterAccessory {
                 }
                 if (this.pollFailing) {
                     this.pollFailing = false;
-                    this.platform.log.info('MELView is reachable again for', this.device.room);
+                    this.platform.log.info('MELView is reachable again for', this.displayName);
                 }
                 this.melviewFailures = 0;
                 this.device.state = this.mergeMelviewState(s);
@@ -1142,13 +1169,17 @@ export class MelviewMatterAccessory {
             .catch(async e => {
                 this.melviewFailures++;
                 await this.updateReachable();
-                const message = e instanceof Error ? e.message : String(e);
+                const message = (e instanceof Error ? e.message : String(e)).replace(/\.$/, '');
                 if (!this.pollFailing) {
                     this.pollFailing = true;
-                    this.platform.log.error('Unable to refresh', this.device.room, 'from MELView:', message,
-                        '- retrying every poll; further failures are logged at debug level.');
+                    // While the unit answers locally, Home still controls and reads
+                    // it: what is lost is only what MELView alone reports.
+                    const local = this.localState === 'ok';
+                    this.platform.log[local ? 'warn' : 'error']('Unable to refresh', this.displayName, 'from MELView:',
+                        message, local ? '- control and readings carry on over ECHONET Lite. Retrying every poll;' :
+                            '- retrying every poll;', 'further failures are logged at debug level.');
                 } else {
-                    this.platform.log.debug('Still unable to refresh', this.device.room, 'from MELView:', message);
+                    this.platform.log.debug('Still unable to refresh', this.displayName, 'from MELView:', message);
                 }
             })
             .finally(() => {
@@ -1257,7 +1288,7 @@ export class MelviewMatterAccessory {
         this.localFailures = 0;
         if (this.localState !== 'ok') {
             this.platform.log.info(this.localState === 'down' ? 'ECHONET Lite answers again from' : 'Talking to',
-                this.device.room, 'directly over ECHONET Lite at', this.localAddress,
+                this.displayName, 'directly over ECHONET Lite at', this.localAddress,
                 '- changes apply at once, without MELView.');
             this.localState = 'ok';
             void this.updateReachable();
@@ -1268,11 +1299,11 @@ export class MelviewMatterAccessory {
         const message = error instanceof Error ? error.message : String(error);
         if (this.localState === 'ok') {
             this.localFailures++;
-            this.platform.log.debug('ECHONET Lite miss for', this.device.room, `(${this.localFailures}):`, message);
+            this.platform.log.debug('ECHONET Lite miss for', this.displayName, `(${this.localFailures}):`, message);
             if (this.localFailures >= localTiming.failuresBeforeDown) {
                 this.localState = 'down';
                 this.localRetryAt = Date.now() + localTiming.retryMs;
-                this.platform.log.warn('Lost ECHONET Lite contact with', this.device.room, '-', message,
+                this.platform.log.warn('Lost ECHONET Lite contact with', this.displayName, '-', message,
                     '- using MELView, which is slower, until it answers again.');
                 // Its meter can no longer be read, so its power is not known.
                 this.power.reset();
@@ -1282,7 +1313,7 @@ export class MelviewMatterAccessory {
             return;
         }
         if (this.localState === 'unknown' && this.localRetryAt === 0) {
-            this.platform.log.info(this.device.room, 'does not answer ECHONET Lite at', this.localAddress, '-',
+            this.platform.log.info(this.displayName, 'does not answer ECHONET Lite at', this.localAddress, '-',
                 message + '. Using MELView, which is slower. Check that EchonetLite is on for the unit',
                 '(Wi-Fi Control app, Edit unit) and that Homebridge can reach it: see the README.');
         }
@@ -1314,11 +1345,11 @@ export class MelviewMatterAccessory {
         this.lastFaultKey = key;
 
         if (key === '') {
-            this.platform.log.info('Fault cleared:', this.device.room);
+            this.platform.log.info('Fault cleared:', this.displayName);
             return;
         }
         this.platform.log.warn(
-            `MELView reported a fault for ${this.device.room} -`,
+            `MELView reported a fault for ${this.displayName} -`,
             hasFault ? `fault: ${fault}` : '',
             hasError ? `error: ${error}` : '',
         );

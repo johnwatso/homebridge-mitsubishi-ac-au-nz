@@ -176,8 +176,8 @@ export class MelviewMitsubishiHomebridgePlatform implements DynamicPlatformPlugi
       let failed = 0;
 
       for (const b of buildings) {
-        this.log.info('Discovered Building [', b.buildingid, '] = \'', b.building,
-          '\' with', b.units.length, 'units!');
+        this.log.info(`Found MELView building "${String(b.building ?? '').trim()}" [${b.buildingid}] with`,
+          b.units.length, b.units.length === 1 ? 'unit.' : 'units.');
         for (const device of b.units) {
           const running = this.controllers.get(this.api.matter!.uuid.generate(device.unitid));
           if (running) {
@@ -202,6 +202,7 @@ export class MelviewMitsubishiHomebridgePlatform implements DynamicPlatformPlugi
             }
 
             const controller = new MelviewMatterAccessory(this, device);
+            this.melviewService!.unitNames.set(device.unitid, controller.displayName);
             controller.uuids().forEach(uuid => listedUUIDs.add(uuid));
 
             for (const accessory of controller.buildAccessories()) {

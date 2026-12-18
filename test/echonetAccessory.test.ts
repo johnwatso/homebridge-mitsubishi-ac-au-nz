@@ -602,3 +602,52 @@ test('with ignoreTurnOnFullFan off, the 100% fan Home adds to a turn-on is sent'
     assert.deepEqual(r.fake.sets.at(-1)!.map(p => [p.epc, [...p.edt]]), [[EPC.power, [0x30]], [EPC.fan, [0x36]]]);
     assert.ok(!r.infos.some(i => i.startsWith('Home added')), JSON.stringify(r.infos));
 });
+
+test('with halfDegrees off, a half degree is rounded to a whole one and goes locally', async () => {
+    const r = await rig({config: {halfDegrees: false}});
+    r.unit.state!.power = 1;
+    r.unit.state!.setmode = WorkMode.HEAT;
+    await r.accessory.handlers!.thermostat!.occupiedHeatingSetpointChange!({occupiedHeatingSetpoint: 2150} as never);
+    assert.deepEqual(r.cloud, []);
+    assert.deepEqual(r.fake.sets.map(set => set.map(p => [p.epc, [...p.edt]])), [[[EPC.setpoint, [22]]]]);
+    assert.equal(r.unit.state!.settemp, '22');
+    assert.ok(r.infos.some(i => i.includes('whole-degree setpoints (halfDegrees off in config)')), JSON.stringify(r.infos));
+});
+
+test('the log says why a half degree goes through MELView while the unit answers locally', async () => {
+    const r = await rig();
+    r.unit.state!.power = 1;
+    r.unit.state!.setmode = WorkMode.HEAT;
+    await r.accessory.handlers!.thermostat!.occupiedHeatingSetpointChange!({occupiedHeatingSetpoint: 2150} as never);
+    assert.deepEqual(r.cloud, ['TS21.5']);
+    assert.ok(r.infos.some(i => i.startsWith('ECHONET Lite takes whole degrees only, so 21.5° for Lounge goes through MELView')),
+        JSON.stringify(r.infos));
+    assert.ok(r.infos.some(i => i.includes('half-degree setpoints.')), 'the startup line says so');
+});
+
+test('the startup line names the unit as Home does, with its unit ID and MELView room once', async () => {
+    const r = await rig();
+    assert.ok(r.infos.includes('Lounge (unit unit-1): local control over ECHONET Lite to mac578 at 10.11.3.251; ' +
+        'no energy monitoring; half-degree setpoints.'), JSON.stringify(r.infos));
+});
+
+test('the 100% fan Home adds to every turn-on is explained once, not each time', async () => {
+    const r = await rig();
+    const handlers = r.accessory.handlers!;
+    const turnOn = () => Promise.all([handlers.onOff!.on!(undefined),
+        handlers.fanControl!.percentSettingChange!({percentSetting: 100} as never)]);
+    await turnOn();
+    await handlers.onOff!.off!(undefined);
+    await turnOn();
+    assert.deepEqual(r.fake.sets.map(set => set.map(p => [p.epc, [...p.edt]])),
+        [[[EPC.power, [0x30]]], [[EPC.power, [0x31]]], [[EPC.power, [0x30]]]], 'both turn-ons left the fan out');
+    assert.equal(r.infos.filter(i => i.startsWith('Home added')).length, 1, JSON.stringify(r.infos));
+});
+
+test('MELView failing while the unit answers locally is a warning, not an error', async () => {
+    const r = await rig();
+    r.melviewFails = true;
+    await r.pollMelview(device().state!);
+    assert.ok(r.warns.some(i => i.startsWith('Unable to refresh Lounge from MELView: MELView did not answer - control')),
+        JSON.stringify(r.warns));
+});
