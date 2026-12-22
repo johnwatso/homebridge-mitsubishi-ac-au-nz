@@ -25,6 +25,7 @@ Applied PW1 to Heat Pump directly over ECHONET Lite.
 ```
 
 - **`Home asked`** lists what Home sent for one change, each part with its delay after the first. A part marked `(its own value, ignored)` was Home repeating what the plugin had just given it.
+- **`Home sent a mode along with turning … off`** means a scene or automation turned the unit off and sent its saved mode too. The mode is left out, because a mode would turn the unit on.
 - **`Applied`** is what went to the unit over ECHONET Lite: `PW` power, `MD` mode, `TS` setpoint, `FS` fan speed.
 - **`MELView accepted`** is the same for a change sent through MELView, which the unit applies on its next check-in.
 

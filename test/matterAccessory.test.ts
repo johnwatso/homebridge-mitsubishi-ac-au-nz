@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {API, Logger, MatterAccessory, PlatformConfig} from 'homebridge';
 
 import {Capabilities, CommandResponse, State, Unit, WorkMode} from '../src/data';
-import {commandTiming, MelviewMatterAccessory} from '../src/matterAccessory';
+import {commandTiming, MelviewMatterAccessory, TURN_OFF_MODE_WINDOW_MS} from '../src/matterAccessory';
 
 // Writes wait to be grouped before sending; most tests check what is sent, not when.
 commandTiming.settleMs = 0;
@@ -187,6 +187,65 @@ test('turning the unit on in Heat at a temperature is one command', async () => 
     } finally {
         Object.assign(commandTiming, saved);
     }
+});
+
+/** Runs Home's writes against a unit, grouped as they are in use, and gives back what was sent. */
+async function sentFor(power: number, writes: (handlers: NonNullable<MatterAccessory['handlers']>) => unknown[] | Promise<unknown[]>,
+    settemp = '22'): Promise<string[]> {
+    const saved = {...commandTiming};
+    commandTiming.settleMs = 50;
+    commandTiming.maxWaitMs = 2000;
+    try {
+        const unit = device();
+        unit.state!.power = power;
+        unit.state!.settemp = settemp;
+        const {calls, controller} = recordingPlatform(unit);
+        await Promise.all(await writes(controller.buildAccessories()[0].handlers!));
+        return calls;
+    } finally {
+        Object.assign(commandTiming, saved);
+    }
+}
+
+test('a "turn off" automation leaves a unit that is already off alone', async () => {
+    // Live capture at 3:20 AM: off, then the mode saved with it. The off is the
+    // plugin's own value, so it is ignored as an echo and only the mode is queued.
+    assert.deepEqual(await sentFor(0, h => [
+        h.onOff!.off!(undefined),
+        h.thermostat!.systemModeChange!({systemMode: SystemMode.Cool}),
+    ]), []);
+});
+
+test('a "turn off" automation with a setpoint never turns the unit on', async () => {
+    // The next night's capture: both setpoints first, then off, then the mode.
+    for (const power of [0, 1]) {
+        assert.deepEqual(await sentFor(power, h => [
+            h.thermostat!.occupiedCoolingSetpointChange!({occupiedCoolingSetpoint: 2100}),
+            h.thermostat!.occupiedHeatingSetpointChange!({occupiedHeatingSetpoint: 2100}),
+            h.onOff!.off!(undefined),
+            h.thermostat!.systemModeChange!({systemMode: SystemMode.Cool}),
+        ]), ['TS21,PW0'], `unit starting with power ${power}`);
+    }
+});
+
+test('off wins over a mode that arrives just before it', async () => {
+    assert.deepEqual(await sentFor(1, h => [
+        h.thermostat!.systemModeChange!({systemMode: SystemMode.Heat}),
+        h.onOff!.off!(undefined),
+    ]), ['PW0']);
+});
+
+test('an on after an off, or a mode picked later, still turns the unit on', async () => {
+    assert.deepEqual(await sentFor(0, h => [
+        h.onOff!.off!(undefined),
+        h.onOff!.on!(undefined),
+        h.thermostat!.systemModeChange!({systemMode: SystemMode.Heat}),
+    ]), ['PW1,MD1']);
+    assert.deepEqual(await sentFor(1, async h => {
+        const off = h.onOff!.off!(undefined);
+        await new Promise(resolve => setTimeout(resolve, TURN_OFF_MODE_WINDOW_MS + 50));
+        return [off, h.thermostat!.systemModeChange!({systemMode: SystemMode.Heat})];
+    }), ['PW0', 'PW1,MD1']);
 });
 
 test('a rejected batch leaves the state as it was and fails every write in it', async () => {

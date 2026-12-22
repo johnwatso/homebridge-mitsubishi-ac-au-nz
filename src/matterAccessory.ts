@@ -149,8 +149,8 @@ interface PendingWrite {
     build: () => Command[] | undefined;
     resolve: () => void;
     reject: (error: unknown) => void;
-    /** Writes the batch looks at together: a turn-on, a fan percentage of 100, any other fan write. */
-    kind?: 'turnOn' | 'fullFan' | 'fan';
+    /** Writes the batch looks at together: a turn-on, a running mode, a fan percentage of 100, any other fan write. */
+    kind?: 'turnOn' | 'mode' | 'fullFan' | 'fan';
     /** When it arrived. */
     at: number;
 }
@@ -161,6 +161,13 @@ interface PendingWrite {
  * is a separate action. A 100% this close to the on is taken as Home's.
  */
 export const TURN_ON_FAN_WINDOW_MS = 500;
+
+/**
+ * A Home scene or automation that turns the unit off also sends the mode and
+ * setpoint saved with it, the mode about 20 ms after the off in a live capture.
+ * A mode this close to an off is taken as part of it, not as a turn-on.
+ */
+export const TURN_OFF_MODE_WINDOW_MS = 500;
 
 /** Matter SystemMode and FanMode values, named for the log. */
 const SYSTEM_MODE_NAMES: Record<number, string> = {
@@ -224,6 +231,8 @@ export class MelviewMatterAccessory {
     private batchTimer?: NodeJS.Timeout;
     private firstWriteAt = 0;
     private lastWriteAt = 0;
+    /** When Home last asked for off, with no on since; 0 otherwise. */
+    private offAskedAt = 0;
 
     /** The unit's address for ECHONET Lite, when its adaptor speaks it and the listener is up. */
     private readonly localAddress?: string;
@@ -362,10 +371,17 @@ export class MelviewMatterAccessory {
             },
             handlers: {
                 onOff: {
-                    on: () => this.handle('on', 'onOff', true,
-                        () => this.queueCommands(() => [new CommandPower(1, this.device, this.platform)], 'turnOn')),
-                    off: () => this.handle('off', 'onOff', false,
-                        () => this.command(new CommandPower(0, this.device, this.platform))),
+                    on: () => {
+                        this.offAskedAt = 0;
+                        return this.handle('on', 'onOff', true,
+                            () => this.queueCommands(() => [new CommandPower(1, this.device, this.platform)], 'turnOn'));
+                    },
+                    off: () => {
+                        // Noted even when it is then ignored as an echo: a mode sent with it must still not turn the unit on.
+                        this.offAskedAt = Date.now();
+                        return this.handle('off', 'onOff', false,
+                            () => this.command(new CommandPower(0, this.device, this.platform)));
+                    },
                 },
                 thermostat: {
                     systemModeChange: (a: {systemMode: number}) =>
@@ -565,9 +581,10 @@ export class MelviewMatterAccessory {
                 this.scheduleBatch();
                 return;
             }
-            const writes = this.pendingWrites;
+            const queued = this.pendingWrites;
             this.pendingWrites = [];
             this.logHeard();
+            const writes = this.withoutModesSentWithOff(queued);
             this.commandQueue = this.commandQueue.then(() => this.runBatch(writes));
         }, Math.max(0, due - Date.now()));
     }
@@ -609,6 +626,24 @@ export class MelviewMatterAccessory {
             await this.pushAcState();
             writes.forEach(write => write.reject(error));
         }
+    }
+
+    /**
+     * The batch with any mode Home sent along with an off made to do nothing
+     * (see TURN_OFF_MODE_WINDOW_MS). A mode otherwise turns the unit on, so a
+     * "turn off" automation started a unit that was already off. The mode is
+     * left out rather than sent by itself, so nothing but the off and the
+     * setpoint reaches the unit.
+     */
+    private withoutModesSentWithOff(writes: PendingWrite[]): PendingWrite[] {
+        const offAt = this.offAskedAt;
+        const sentWithOff = (write: PendingWrite) =>
+            write.kind === 'mode' && offAt > 0 && Math.abs(write.at - offAt) <= TURN_OFF_MODE_WINDOW_MS;
+        if (!writes.some(sentWithOff)) {
+            return writes;
+        }
+        this.platform.log.info('Home sent a mode along with turning', this.displayName, 'off - leaving the mode out, so it stays off.');
+        return writes.map(write => sentWithOff(write) ? {...write, build: () => []} : write);
     }
 
     /**
@@ -745,10 +780,12 @@ export class MelviewMatterAccessory {
             return this.command(new CommandPower(0, this.device, this.platform));
         }
         const onCmd = new CommandPower(1, this.device, this.platform);
+        const commands: Command[] = [onCmd];
         if (target.workMode !== undefined) {
-            return this.command(onCmd, new CommandWorkMode(target.workMode, this.device, this.platform));
+            commands.push(new CommandWorkMode(target.workMode, this.device, this.platform));
         }
-        return this.command(onCmd);
+        // Marked, so a mode Home sends along with an off can be told apart; see withoutModesSentWithOff.
+        return this.queueCommands(() => commands, 'mode');
     }
 
     private applySetpoint(centiDegrees: number, written: WorkMode): Promise<void> {

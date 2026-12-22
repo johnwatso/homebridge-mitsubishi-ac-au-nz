@@ -5,6 +5,13 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Fixed
+- **A "turn off" automation no longer turns the heat pump on.** Home sends the
+  mode and temperature saved with a scene or automation along with the off, and
+  the plugin took the mode as a request to turn on. With the unit already off,
+  it started. A mode that arrives within half a second of an off is now left
+  out, so the off stands.
+
 ### Changed
 - **A new README and docs, one topic per page.** The README is now a front
   page: what you get, what you need, a four-step start, and an index. The old
