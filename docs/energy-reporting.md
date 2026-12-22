@@ -113,7 +113,7 @@ The request and response shape was confirmed against a live NZ unit on
 would be 80–100 kWh per hour, which is physically impossible for a
 residential heat pump. Readings for the current hour showed up within the
 same morning, so the lag is small. The parser skips anything malformed, and the first report
-per unit is logged (`Energy for <room>: N hourly readings, X kWh total`), so a
+per unit is logged (`Energy for <name>: N hourly readings, X kWh total`), so a
 mismatch shows up in the logs rather than as bad data in Home.
 
 ## Sources

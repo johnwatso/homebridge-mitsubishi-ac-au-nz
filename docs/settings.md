@@ -12,6 +12,7 @@ Every setting appears in the plugin's settings in the Homebridge UI. In `config.
   "outdoorTemperature": false,
   "autoMode": false,
   "ignoreTurnOnFullFan": true,
+  "halfDegrees": true,
   "dry": false,
   "pollInterval": 10
 }
@@ -29,6 +30,7 @@ Only `platform`, `user` and `password` are needed. Everything else has a default
 | `outdoorTemperature` | `false` | Add an outdoor temperature sensor for each unit. See [Outdoor temperature](#outdoor-temperature). |
 | `autoMode` | `false` | Offer the unit's Auto mode in Home. See [Auto mode](#auto-mode). |
 | `ignoreTurnOnFullFan` | `true` | Leave out the 100% fan speed Apple Home adds to every turn-on. See [Fan at turn-on](#fan-at-turn-on). |
+| `halfDegrees` | `true` | Keep half-degree setpoints on units that take them. See [Half degrees](#half-degrees). |
 | `dry` | `false` | Allow Dry mode on units that report it. Experimental: it maps to Matter's Dry mode, and how Apple Home shows that may change between iOS versions. |
 | `pollInterval` | `10` | Seconds between MELView checks, from `5` to `120`. See [Poll interval](#poll-interval). |
 
@@ -58,6 +60,9 @@ Apple Home follows every turn-on with a fan speed of 100% of its own, a few mill
 While `ignoreTurnOnFullFan` is on, a 100% that arrives within half a second of turning the unit on from off is left out, and the fan stays as it was. A speed you pick while the unit runs, any other speed, or a named fan mode sent with the turn-on still goes through. To start at full fan, turn the unit on first, then move the slider.
 
 Set it to `false` if a later Home update stops sending the 100%. The log shows whether it still does; see [Reading the log](troubleshooting.md#reading-the-log).
+
+## Half degrees
+ECHONET Lite only takes whole degrees, so a half-degree setpoint goes through MELView and waits for the unit's next check-in, about 30 seconds. With `"halfDegrees": false`, setpoints round to the nearest whole degree (21.5° becomes 22°) and apply at once under local control.
 
 ## Poll interval
 How often the plugin checks MELView for changes made outside Home, such as at the wall. Changes from Home show at once whatever this is set to. While a unit answers over ECHONET Lite, it is read locally every 5 seconds and MELView only once a minute, so this mostly matters for units without local control. Higher values are gentler on the MELView API.

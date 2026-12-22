@@ -443,6 +443,20 @@ test('an accepted command is logged, naming the delivery route', async () => {
     assert.ok(log.infos.some(i => i.includes('next poll')), 'the slower route should be explained');
 });
 
+test('the log names a unit as Home does once the platform has given its name', async () => {
+    stubFetch([loginResponse(), acceptedCommandResponse(), acceptedCommandResponse()]);
+    const log = recordingLog();
+    const melview = service(log);
+    const unitID = command().getUnitID();
+
+    await melview.command(command());
+    melview.unitNames.set(unitID, 'Heat Pump');
+    await melview.command(command());
+
+    assert.ok(log.infos.some(i => i.startsWith(`MELView accepted PW1 for unit ${unitID} -`)), JSON.stringify(log.infos));
+    assert.ok(log.infos.some(i => i.startsWith('MELView accepted PW1 for Heat Pump -')), JSON.stringify(log.infos));
+});
+
 test('a command the unit takes over the LAN says so', async () => {
     stubFetch([loginResponse(), acceptedCommandResponse(), truncatedBodyResponse()]);
     const log = recordingLog();

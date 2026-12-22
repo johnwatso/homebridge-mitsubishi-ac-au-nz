@@ -8,7 +8,7 @@ What to expect from Apple Home and Homebridge, how to read the plugin's log, and
 - **On Homebridge 2.5.0**, the first start after such a change can stop the bridge's Matter server (`Required dependency NodeActivity is not available` in the log). Restart once more and it comes up normally. Homebridge 2.5.1 doesn't have this problem.
 - **Apple Home sends 100% fan with every turn-on.** The plugin leaves it out, so the fan stays as it was. To start at full fan, turn the unit on first, then move the slider. See [Settings → Fan at turn-on](settings.md#fan-at-turn-on).
 - **Energy moves in 0.1 kWh steps.** That's how the unit's meter counts, so usage and live power update every few minutes, not every second. Home counts use from when it added the heat pump. Without local control, usage comes from MELView and runs up to an hour behind, with no live power. Apple Home may count an accessory that comes through a bridge only toward the whole-home total. See [Energy reporting](energy-reporting.md).
-- **Half-degree setpoints go through MELView.** ECHONET Lite only takes whole degrees, so a half degree takes about 30 seconds to reach the unit.
+- **Half-degree setpoints go through MELView.** ECHONET Lite only takes whole degrees, so a half degree takes about 30 seconds to reach the unit. To round to whole degrees instead, see [Half degrees](settings.md#half-degrees).
 - **Swing isn't available.** Homebridge's Matter fan control has no swing (`rockSetting`) handler, so swing was dropped in the move to Matter.
 - **Units without Auto fan** use their lowest speed when the slider is at 0%. Turn the unit off with its power control.
 - **Dry mode is best-effort.** It maps to Matter's Dry mode, and how Apple Home shows that isn't guaranteed across iOS versions.

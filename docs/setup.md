@@ -67,9 +67,9 @@ MAC-568 and MAC-578 Wi-Fi adaptors speak ECHONET Lite, an open local protocol. W
 1. In the Wi-Fi Control app, open the unit's **Edit unit** page and switch **EchonetLite** on.
 2. Leave **Local Control (ECHONET Lite)** on in the plugin's settings (`echonet`, on by default). The plugin listens on UDP port 3610, so no other app on the Homebridge host may use it.
 
-At startup the log says which way each unit goes: `Talking to <room> directly over ECHONET Lite at <address>`, or why not.
+At startup the log has one line per unit: the name Home shows, its MELView unit ID and room, where local control aims, whether energy is reported, and whether setpoints keep half degrees. Then `Talking to <name> directly over ECHONET Lite` once the unit answers, or why it can't.
 
-MELView is still used to sign in, find your units, and read setpoint limits, which way Auto is running, faults and energy. It takes over by itself whenever the unit stops answering locally. While the unit answers, MELView is checked only once a minute. ECHONET Lite takes whole degrees only, so a half-degree setpoint goes through MELView, while the rest of the same change goes locally.
+MELView is still used to sign in, find your units, and read setpoint limits, which way Auto is running, faults and energy. It takes over by itself whenever the unit stops answering locally. While the unit answers, MELView is checked only once a minute. ECHONET Lite takes whole degrees only, so a half-degree setpoint goes through MELView, while the rest of the same change goes locally. To keep every setpoint local, turn off [half degrees](settings.md#half-degrees).
 
 ### Homebridge and the unit on different networks
 The adaptor only answers requests from its own subnet. It ignores ECHONET Lite from other subnets, and it refuses MELView's direct LAN command (`/smart`, HTTP 403) from anywhere but a real device on its subnet, including requests your router relays for you. If Homebridge and the units are on different VLANs, there are two ways to get local control:
